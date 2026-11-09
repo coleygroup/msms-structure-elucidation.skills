@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 from msms_structure_elucidation.mcp.backends import make_backend
+from msms_structure_elucidation.config import simulator_profile
 from msms_structure_elucidation.mcp.jobs import ACTIVE, FINISHED, JobStore, read_json, write_json
 
 CONTEXT = 'MSMS_PIPELINE_JOB'
@@ -37,9 +38,7 @@ def group_size(config: dict, model: str, energy_count: int = 5) -> int:
         if int(explicit) < 1:
             raise ValueError('prediction_group_size must be positive or auto')
         return int(explicit)
-    profile = config.get('models', {}).get('simulator', {})
-    if model == 'glacier':
-        profile = profile.get('glacier', {})
+    profile = simulator_profile(config.get('models', {}).get('simulator', {}), model)
     rate = float(profile.get('spectra_per_second') or 0)
     duration = float(settings.get('target_prediction_seconds', 600))
     if not math.isfinite(rate) or not math.isfinite(duration) or rate < 0 or duration <= 0:
@@ -120,7 +119,7 @@ def _prepare_submission(arguments: dict, store: JobStore, parent: str, config: d
 
 
 def run_groups(arguments: dict):
-    """Keep a bounded queue of prepared groups across endpoints, yielding complete groups to CPU decoding."""
+    """Keep bounded prediction groups on the selected backend and yield them to CPU decoding."""
     store, parent, config = context()
     # Launchers must use the small MCP interpreter, not import scientific packages
     # into the server. The actual model task starts the recorded scientific Python.
@@ -205,7 +204,8 @@ def resume_cpu(store: JobStore, parent: str, config: dict, backend=None) -> None
                 raise RuntimeError('Parent analysis ended while waiting for CPU resources')
             if not getattr(scheduler, 'managed', False) and getattr(backend, 'dispatcher', True):
                 backend.pump()
-            time.sleep(.25)
+            if store.status(parent).get('phase') == 'waiting_cpu':
+                time.sleep(.25)
 
 
 def cache_wait_callbacks() -> tuple:
@@ -220,7 +220,6 @@ def cache_wait_callbacks() -> tuple:
 
 def inference(params: dict, job_dir: Path, config: dict, devices: str | None, log) -> dict:
     """Execute one prepared request using only the devices granted to this child job."""
-    from msms_structure_elucidation import cli
     from msms_structure_elucidation.prediction_cache import file_fingerprint, source_fingerprint
     current = {path: file_fingerprint(Path(path), job_dir.parent / 'fingerprints') for path in params['weights']}
     if current != params['weights'] or source_fingerprint(Path(params['ms_pred_dir']) / 'src/ms_pred') != params['native_source']:
@@ -230,14 +229,8 @@ def inference(params: dict, job_dir: Path, config: dict, devices: str | None, lo
     if arguments['model'] == 'glacier':
         for name in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'NUMEXPR_NUM_THREADS'):
             os.environ.setdefault(name, '1')
-        arguments['num_gpu_workers'] = 1
-    else:
-        arguments['num_gpu_workers'] = max(1, int(arguments['num_gpu_workers'])) * max(1, len(devices.split(',')) if devices else 1)
-    request = job_dir / 'model.json'
-    write_json(request, {'arguments': arguments, 'prepared': params.get('prepared'),
-                         'publish_dir': str(job_dir / 'native_outputs')})
-    result = cli.worker(params['python'], 'run-model', model_request=request,
-                        ms_pred_dir=params['ms_pred_dir'], log_handle=log)
+    result, request = _inference_worker(params, arguments, job_dir, devices, log,
+                                       config.get('mcp', {}))
     if params.get('publish_raw_records') and not params.get('defer_raw_publication'):
         import subprocess
         env = {**os.environ, 'CUDA_VISIBLE_DEVICES': '', 'PYTHONPATH':
@@ -247,6 +240,80 @@ def inference(params: dict, job_dir: Path, config: dict, devices: str | None, lo
             '--folder', result['save_dir'], '--request', str(request)], env=env, check=True,
             stdout=log, stderr=subprocess.STDOUT)
     return result
+
+
+def _inference_worker(params: dict, arguments: dict, job_dir: Path, devices: str | None,
+                      log, settings: dict) -> tuple[dict, Path]:
+    """Retry CUDA OOM in fresh processes and retain a measured limit for this model/GPU profile."""
+    import subprocess
+    from msms_structure_elucidation import cli
+    from msms_structure_elucidation.prediction_cache import digest, file_lock
+    retries = int(settings.get('gpu_oom_retries', 3))
+    if retries < 0 or retries > 8:
+        raise ValueError('mcp.gpu_oom_retries must be between 0 and 8')
+    requested = int(arguments['batch_size'])
+    batch = requested
+    key = None
+    limits_path = job_dir.parent / 'gpu-batch-limits.json'
+    if devices and retries:
+        from msms_structure_elucidation.mcp.metrics import GpuMonitor, sample
+        try:
+            cards = sample(GpuMonitor(job_dir, devices).selector)
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+            cards = []  # CUDA can work without NVML; recovery still works without a reusable limit.
+        if cards:
+            key = digest({'model': arguments['model'], 'weights': sorted(params['weights'].values()),
+                'native_source': params['native_source'], 'workers': arguments['num_gpu_workers'],
+                'sparse_k': arguments.get('sparse_k', 100),
+                'gpus': sorted((c['name'], c['memory_total_mib']) for c in cards)})
+            saved = read_json(limits_path, {}).get(key, {})
+            batch = min(batch, int(saved.get('batch_size', batch)))
+    if batch < 1:
+        raise ValueError('Inference batch size must be positive')
+    receipt = {'requested_batch_size': requested, 'effective_batch_size': batch,
+               'resource_key': key, 'attempts': []}
+    receipt_path = job_dir / 'inference-attempts.json'
+    for number in range(1, retries + 2):
+        attempt = {'number': number, 'batch_size': batch, 'state': 'running'}
+        receipt['attempts'].append(attempt)
+        receipt['effective_batch_size'] = batch
+        write_json(receipt_path, receipt)
+        prepared = params.get('prepared')
+        if prepared and batch != requested and arguments['model'] == 'glacier':
+            payload = read_json(Path(prepared))
+            payload['options']['batch_size'] = batch
+            prepared = str(job_dir / f'prepared-attempt-{number}.json')
+            write_json(Path(prepared), payload)
+        request = job_dir / ('model.json' if number == 1 else f'model-attempt-{number}.json')
+        write_json(request, {'arguments': {**arguments, 'batch_size': batch}, 'prepared': prepared,
+                             'publish_dir': str(job_dir / 'native_outputs')})
+        try:
+            result = cli.worker(params['python'], 'run-model', model_request=request,
+                                ms_pred_dir=params['ms_pred_dir'], log_handle=log)
+        except RuntimeError as exc:
+            message = str(exc)
+            text = message.lower()
+            oom = ('out of memory' in text and 'cuda' in text) or any(marker in text for marker in
+                ('cudaerrormemoryallocation', 'cublas_status_alloc_failed', 'cudnn_status_alloc_failed'))
+            attempt.update(state='failed', cuda_oom=oom, error=message[-6000:])
+            write_json(receipt_path, receipt)
+            if not devices or not oom or batch == 1 or number > retries:
+                raise
+            batch = max(1, batch // 2)
+            log.write(f'CUDA OOM: retrying in a fresh process with batch size {batch}; '
+                      f'failed attempt {number} retained in {receipt_path.name}\n')
+            log.flush()
+            continue
+        attempt['state'] = 'done'
+        write_json(receipt_path, receipt)
+        if key and any(row.get('cuda_oom') for row in receipt['attempts']):
+            with file_lock(limits_path.with_suffix('.lock')):
+                limits = read_json(limits_path, {})
+                previous = int(limits.get(key, {}).get('batch_size', batch))
+                limits[key] = {'batch_size': min(previous, batch), 'validated_by': job_dir.name}
+                write_json(limits_path, limits)
+        return {**result, 'inference_execution': receipt}, request
+    raise RuntimeError('Inference exhausted its bounded CUDA OOM retries')
 
 
 def cancel_children(store: JobStore, job_id: str, config: dict) -> None:
@@ -261,5 +328,5 @@ def cancel_children(store: JobStore, job_id: str, config: dict) -> None:
 def dispatch_pending(store: JobStore, config: dict) -> None:
     """Continue detached local queues after a runner finishes, even without a connected client."""
     name = config.get('mcp', {}).get('backend', 'local')
-    if name in ('local', 'pool') and not config.get('mcp', {}).get('scheduler_process', False):
+    if name == 'local' and not config.get('mcp', {}).get('scheduler_process', False):
         make_backend(name, store, config, config.get('_mcp_python')).pump()

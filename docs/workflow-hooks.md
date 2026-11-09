@@ -48,6 +48,14 @@ The request retains the original input IDs and the feature manifest's hash. A ru
 
 The main CLI also exposes these commands as `msms-structure-elucidation workflow ...`, or use `python -m msms_structure_elucidation.workflow_guard ...`.
 
+## Review policy
+
+Follow [agent analysis by batch size](agent-analysis-policy.md). The checker uses the full frozen feature set from `request.json`: below 10 unknowns, agent evidence review remains required by default; at 10 or more, agent review, proposals and de novo are off by default. Raw-file counts, worker chunks and completed subsets do not change this cutoff. Explicit user selections override the default for their scope.
+
+Registration uses `--agent-review auto` by default. For a user override, use `--agent-review required|skip --policy-evidence <user-decision-artifact>`, or record an `agent_review` object with `mode`, `source: user`, `reason` and `evidence` on the run or an identified feature. `check`/`finish` include the resolved `agent_analysis`; changing the effective policy invalidates cached checks. The completion receipt records that policy.
+
+A large batch without agent review still needs complete prediction/search coverage, final reports, feature accounting and verified terminal jobs. It can finish without review files or fabricated user skip choices. An explicit de novo/proposal choice must still be completed and scored, even when reviews are disabled. A review opt-in alone does not require de novo follow-up for a large batch.
+
 ## Maintain evidence while work runs
 
 Update `state.json` as real artifacts are published, preferably by atomic replacement. Keep the state and source evidence consistent; a checklist assertion alone is not evidence. The checker verifies artifact presence, JSON structure, result hashes, terminal status and input accounting. The agent remains responsible for reading the scientific evidence and verifying remote process/scheduler state.
@@ -78,13 +86,13 @@ The receipt at `status_path` uses `state` (`queued`, `submitted`, `running`, `wa
 
 Preserve native receipts when possible. For remote MCP jobs or scheduler/controller formats that differ, save a local polling receipt with those normalized fields **and** the source host, job ID, observation time and underlying status/log/exit evidence. Do not convert an active job into a terminal receipt based on a PID or progress count. Failed/cancelled job entries also need a `reason` and `evidence` paths documenting their disposition. Resource waits remain active work to monitor.
 
-For each feature, record its `outcome`, `result` and `review` paths. Supported final outcomes are `ranked`, `no_candidates`, `excluded` and `failed`. Excluded/failed entries need `reason` and `evidence` paths; they do not require fabricated spectra or peak reviews. Unresolved formula, energy, coverage or model errors remain pending, or are reported explicitly as failures with evidence. A failed outcome produces `completed_with_failures`, not a fully successful analysis.
+For each feature, record its `outcome` and `result`; record `review` when agent review is enabled. Supported final outcomes are `ranked`, `no_candidates`, `excluded` and `failed`. Excluded/failed entries need `reason` and `evidence` paths; they do not require fabricated spectra or peak reviews. Unresolved formula, energy, coverage or model errors remain pending, or are reported explicitly as failures with evidence. A failed outcome produces `completed_with_failures`, not a fully successful analysis.
 
-Use [msms-evidence-review](../.agents/skills/msms-evidence-review/SKILL.md) and its [checklist](../.agents/skills/msms-evidence-review/references/evidence-review.md) to assess every result, including strong matches and no-candidate outcomes. The canonical machine-readable fields and energy/provenance rules are in its [per-feature review format](../.agents/skills/msms-evidence-review/references/review-format.md). This format is the same for direct reviews and delegated drafts; provisional assessments do not satisfy final completion.
+Use [msms-evidence-review](../.agents/skills/msms-evidence-review/SKILL.md) and its [checklist](../.agents/skills/msms-evidence-review/references/evidence-review.md) to assess every result whose agent review is enabled, including strong matches and no-candidate outcomes. The canonical machine-readable fields and energy/provenance rules are in its [per-feature review format](../.agents/skills/msms-evidence-review/references/review-format.md). This format is the same for direct reviews and delegated drafts; provisional assessments do not satisfy final completion.
 
 Delegated reviewers write under their assignment directories. The coordinator checks the reasoning, validates feature identity, current source hash and every observed spectrum key, and atomically publishes accepted final drafts with `msms-workflow-guard review-check --project-dir <project> --feature-id <id> --result <result.json> --review <draft.json> --publish <canonical-evidence_review.json>`. Failed validation preserves the existing canonical review. Keep reviewer tasks under supervision until their requested assessments are accepted or explicitly accounted for; dispatch alone is not completion. Workflow state points to the accepted canonical review, and the checker still verifies it at finalization.
 
-If either weak-evidence flag is true, record the user's `denovo` choice on that feature, separately from the assessment:
+For fewer than 10 unknowns, if either weak-evidence flag is true, record the user's `denovo` choice on that feature, separately from the assessment:
 
 ```json
 {

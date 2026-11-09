@@ -1,7 +1,9 @@
-"""Launch MCP jobs on this host (with a GPU picker) or through Slurm.
+"""Schedule every MCP stage through one local, Slurm or Kubernetes backend.
 
 Nothing here names a host, partition or GPU type: the local backend measures the GPUs it
 finds, and the Slurm backend emits only the sbatch options set in `mcp.slurm`.
+SSH transport is supplied by hostsetup.client_entry; a remote
+MCP server still uses local, slurm or kubernetes execution on its own host.
 """
 from __future__ import annotations
 
@@ -178,7 +180,7 @@ class LocalBackend:
                     cpu += 1
             queued = [job for job in snapshot if job['state'] == 'queued']
             for job in sorted(queued, key=lambda job: (timestamp(job.get('created')), job['job_id'])):
-                if self.store.launch(job['job_id']).get('backend') in ('feature-pipeline','feature-worker','cpu-worker'):
+                if self.store.launch(job['job_id']).get('backend') in VIRTUAL_BACKENDS:
                     continue
                 if job['task'] in self.exclude_tasks or job['task'] in WORKER_OWNED_TASKS:
                     continue
@@ -391,7 +393,7 @@ class SlurmBackend:
             finally:
                 self._poll_states = None
         self._pump_allocated = sum(r.get('kind') != 'gpu' and self.store.status(r['job_id'])['state'] in ('submitted', 'running', 'done')
-                                   and self.store.launch(r['job_id']).get('backend') not in ('feature-pipeline','feature-worker','cpu-worker') for r in rows)
+                                   and self.store.launch(r['job_id']).get('backend') not in VIRTUAL_BACKENDS for r in rows)
         try:
             for row in sorted(rows, key=lambda r: (timestamp(r.get('created')), r['job_id'])):
                 if (row['state']=='queued' and row['task'] not in self.exclude_tasks | WORKER_OWNED_TASKS
@@ -403,7 +405,7 @@ class SlurmBackend:
     def submit(self, job_id: str) -> None:
         if not self.dispatcher:
             return
-        with self.lock, file_lock(self.store.path(job_id) / 'submission.lock'):
+        with self.lock, file_lock(self.store.root / 'slurm-submission.lock'):
             self._submit(job_id)
 
     def _submit(self, job_id: str) -> None:
@@ -414,9 +416,15 @@ class SlurmBackend:
         request = self.store.request(job_id)
         if request['task'] in WORKER_OWNED_TASKS:
             return
+        if request.get('kind') == 'gpu':
+            allocated = sum(row.get('kind') == 'gpu'
+                and self.store.launch(row['job_id']).get('backend') == self.name
+                for row in self.store.active())
+            if allocated >= self.capacity():
+                return
         if request.get('kind') != 'gpu':
             allocated = self._pump_allocated if self._pump_allocated is not None else sum(r.get('kind') != 'gpu' and r['state'] in ('submitted', 'running', 'done')
-                            and self.store.launch(r['job_id']).get('backend') not in ('feature-pipeline','feature-worker','cpu-worker')
+                            and self.store.launch(r['job_id']).get('backend') not in VIRTUAL_BACKENDS
                             for r in self.store.active())
             if allocated >= self.max_live_pipelines or not self.admission.admit(job_id):
                 return
@@ -473,7 +481,8 @@ class SlurmBackend:
             return self.store.set_status(job_id, 'cancelled', scheduler_state=state, finished=now())
         if state in SLURM_FAILED or (state == 'PREEMPTED' and not self.slurm.get('requeue')):
             return self.store.set_status(job_id, 'failed', scheduler_state=state, finished=now(),
-                error=f'Slurm job {job} ended as {state} without a result; see slurm-{job}.log')
+                error=f'Slurm job {job} ended as {state} without a result; see slurm-{job}.log\n'
+                      + self.store.log_tail(job_id, 2000))
         # A requeued job waits again even if its runner had started.
         return self.store.set_status(job_id, 'submitted' if state in SLURM_WAITING else status['state'],
                                      scheduler_state=state)
@@ -490,14 +499,14 @@ class SlurmBackend:
             observed = self.poll(job_id)
             if observed['state'] in ('done', 'failed', 'cancelled'):
                 return observed
-        if job and status['state'] in ACTIVE + ('done',) and not status.get('cancel_requested'):
-            cancelled = subprocess.run(['scancel', job], capture_output=True, text=True)
+        if job and status['state'] in ACTIVE + ('done',) and not status.get('cancel_submitted'):
+            cancelled = subprocess.run(['scancel', job], capture_output=True, text=True, timeout=30)
             if cancelled.returncode:
                 observed = self.poll(job_id)
                 if observed['state'] in ('done', 'failed', 'cancelled'):
                     return observed
                 raise RuntimeError(f'Slurm cancellation not confirmed: {cancelled.stderr[-1000:]}')
-            self.store.set_status(job_id, status['state'], cancel_requested=True)
+            self.store.set_status(job_id, status['state'], cancel_requested=True, cancel_submitted=True)
         if job:
             return self.poll(job_id)
         return self.store.set_status(job_id, 'cancelled', finished=now())
@@ -519,7 +528,7 @@ class SlurmBackend:
 
 
 def make_backend(name: str, store: JobStore, config: dict, python: str | None = None):
-    """Load only the selected execution adapter; a single host needs no fleet layer."""
+    """Load one execution adapter and its shared CPU/GPU feature queues."""
     if name == 'local':
         backend = LocalBackend(store, config, python)
     elif name == 'slurm':
@@ -527,15 +536,13 @@ def make_backend(name: str, store: JobStore, config: dict, python: str | None = 
     elif name == 'kubernetes':
         from msms_structure_elucidation.mcp.kubernetes import KubernetesBackend
         backend = KubernetesBackend(store, config, python)
-    elif name == 'pool':
-        from msms_structure_elucidation.mcp.fleet import FleetBackend
-        backend = FleetBackend(store, config, python)
+    elif name == 'ssh':
+        raise ValueError('SSH is a transport, not an execution backend. For one remote MCP server use '
+                         'execution.mode: remote and generate its client entry with mcp-config; set '
+                         'mcp.backend to local, slurm or kubernetes on that server.')
     else:
-        raise ValueError(f'Unknown MCP backend {name!r}; use local, slurm, kubernetes or pool')
+        raise ValueError(f'Unsupported MCP backend {name!r}; select one of local, slurm or kubernetes')
     if config.get('mcp', {}).get('feature_pipeline', False) and name == config.get('mcp', {}).get('backend'):
-        if name=='pool' and config['mcp'].get('feature_placement','workers')=='workers':
-            from msms_structure_elucidation.mcp.placement import WorkerFeatureBackend
-            return WorkerFeatureBackend(backend,store,config,python)
         from msms_structure_elucidation.mcp.features import FeatureBackend
         return FeatureBackend(backend, store, config, python)
     return backend

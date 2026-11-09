@@ -37,7 +37,7 @@ def ensure(store: JobStore, config: dict, python: str | None, exclude: set[str])
                 return
         receipt = read_json(store.root / 'scheduler-service.json', {})
         if receipt.get('host') != socket.gethostname() and time.time() - receipt.get('heartbeat', 0) < 30:
-            raise RuntimeError('This job root has a scheduler on another host; use a separate endpoint job root')
+            raise RuntimeError('This job root has a scheduler on another host; reconnect to that coordinator')
         snapshot = control / 'config.json'
         write_json(snapshot, {'config': config, 'exclude_tasks': sorted(exclude)})
         env = {**os.environ, 'PYTHONPATH': str(Path(__file__).resolve().parents[2]) + os.pathsep + os.environ.get('PYTHONPATH', '')}
@@ -79,8 +79,6 @@ def main(argv: list[str] | None = None) -> int:
                 config['_mcp_dispatcher'] = config['_mcp_cpu_dispatcher']
             backend = LocalBackend(store, config, sys.executable)
             backend.exclude_tasks = set(payload['exclude_tasks'])
-            if config.get('mcp', {}).get('backend') == 'pool':
-                backend.child_cancel = lambda child: store.set_status(child, store.status(child)['state'], cancel_requested=True)
             stopped = False
             def stop(*_):
                 nonlocal stopped

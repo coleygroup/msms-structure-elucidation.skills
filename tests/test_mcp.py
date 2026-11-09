@@ -1,6 +1,7 @@
 import asyncio
 import importlib.util
 import json
+import errno
 import os
 import stat
 import sys
@@ -13,7 +14,7 @@ from unittest.mock import patch
 
 from msms_structure_elucidation import hostsetup
 from msms_structure_elucidation.mcp import backends, runner, tasks
-from msms_structure_elucidation.mcp.jobs import JobStore
+from msms_structure_elucidation.mcp.jobs import JobStore, read_json
 
 SPECTRUM = '>compound x\n>parentmass 195.0877\n>ionization [M+H]+\n>formula C8H10N4O2\n\n>collision 20\n138.0662 100\n110.0713 20\n'
 
@@ -33,6 +34,28 @@ def fake_tools(directory: Path, scripts: dict[str, str]) -> dict:
 
 
 class JobStoreTest(unittest.TestCase):
+    @unittest.skipUnless(hasattr(errno,'ESTALE'),'Platform has no stale-handle errno')
+    def test_stale_nfs_reads_reopen_but_unrelated_io_failures_propagate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'status.json'
+            with patch.object(Path,'read_text',side_effect=[OSError(errno.ESTALE,'Stale file handle'),
+                    '{"state":"running"}']) as read, patch('msms_structure_elucidation.mcp.jobs.time.sleep'):
+                self.assertEqual(read_json(path),{'state':'running'})
+                self.assertEqual(read.call_count,2)
+            with patch.object(Path,'read_text',side_effect=OSError(errno.EIO,'persistent I/O error')):
+                with self.assertRaises(OSError):read_json(path)
+            with patch.object(Path,'read_text',side_effect=OSError(errno.ESTALE,'Stale file handle')) as read, \
+                    patch('msms_structure_elucidation.mcp.jobs.time.sleep'):
+                with self.assertRaises(OSError):read_json(path)
+                self.assertEqual(read.call_count,6)
+
+    def test_empty_store_remains_idle_after_its_first_inventory_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JobStore(Path(tmp))
+            self.assertFalse(store.has_active())
+            self.assertEqual(store.active(),[])
+            self.assertFalse(store.has_active())
+
     def test_same_request_reuses_the_job_and_a_failed_one_restarts(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = JobStore(Path(tmp))
@@ -165,6 +188,42 @@ class LocalBackendTest(unittest.TestCase):
 
 
 class SlurmTest(unittest.TestCase):
+    def test_forwarded_cancel_request_is_submitted_once_to_slurm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JobStore(Path(tmp))
+            job,_ = store.create('model_inference',{},kind='gpu')
+            store.set_launch(job,backend='slurm',slurm_job_id='1234')
+            store.set_status(job,'submitted',cancel_requested=True)
+            backend = backends.SlurmBackend(store,{})
+            with patch.object(backends.subprocess,'run',return_value=SimpleNamespace(
+                    returncode=0,stdout='',stderr='')) as submit, \
+                    patch.object(backend,'poll',return_value={'state':'submitted'}):
+                backend.cancel(job)
+                backend.cancel(job)
+            submit.assert_called_once_with(['scancel','1234'],capture_output=True,text=True,timeout=30)
+            self.assertTrue(store.status(job)['cancel_submitted'])
+
+    def test_direct_gpu_submissions_share_a_limit_while_cpu_work_remains_independent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JobStore(Path(tmp))
+            first,_ = store.create('model_inference',{'index':1},kind='gpu')
+            second,_ = store.create('model_inference',{'index':2},kind='gpu')
+            cpu,_ = store.create('infer_formulas',{},kind='cpu')
+            backend = backends.SlurmBackend(store,{'mcp':{'max_concurrent_jobs':1}})
+            with patch.object(backends.subprocess,'run',return_value=SimpleNamespace(
+                    returncode=0,stdout='1234\n',stderr='')) as submit:
+                backend.submit(first)
+                backend.submit(second)
+                backend.submit(cpu)
+                self.assertEqual(submit.call_count,2)
+                self.assertEqual(store.status(second)['state'],'queued')
+                store.set_status(first,'done')
+                backend.submit(second)
+                self.assertEqual(submit.call_count,2)
+                store.set_status(first,'done',scheduler_confirmed=True)
+                backend.submit(second)
+                self.assertEqual(submit.call_count,3)
+
     def test_scheduler_tick_batches_accounting_and_reads_active_queue_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = JobStore(Path(tmp))
@@ -279,7 +338,8 @@ class ClientConfigTest(unittest.TestCase):
         entry = hostsetup.client_entry({'mode': 'remote', 'host': 'user@gpu-box', 'repo': '~/my repo',
                                         'python': '.cache/mcp-venv/bin/python', 'prefix': None, 'ssh_options': ['Port=2222']})
         self.assertEqual(entry['command'], 'ssh')
-        self.assertEqual(entry['args'][:5], ['-o', 'BatchMode=yes', '-o', 'Port=2222', 'user@gpu-box'])
+        self.assertEqual(entry['args'][:4], ['-o', 'BatchMode=yes', '-o', 'Port=2222'])
+        self.assertEqual(entry['args'][-2], 'user@gpu-box')
         self.assertEqual(entry['args'][-1], "cd ~/'my repo' && .cache/mcp-venv/bin/python -m msms_structure_elucidation.mcp")
         with self.assertRaises(ValueError):
             hostsetup.client_entry({'mode': 'remote', 'host': 'h', 'repo': None})
@@ -321,7 +381,7 @@ class TaskTest(unittest.TestCase):
             ckpt = Path(tmp) / 'gen.ckpt'
             ckpt.write_text('x')
             config = {'_config_path': str(Path(tmp) / 'c.yaml'),
-                      'models': {'simulator': {'ms_pred_src': tmp, 'gen_ckpt': str(ckpt), 'inten_ckpt': ''}, 'denovo': {}}}
+                      'models': {'simulator': {'python': sys.executable, 'ms_pred_src': tmp, 'gen_ckpt': str(ckpt), 'inten_ckpt': ''}, 'denovo': {}}}
             self.assertEqual(tasks.missing_assets('predict_spectra', config), ['models.simulator.inten_ckpt'])
             self.assertEqual(tasks.missing_assets('predict_spectra', config, model='glacier'), ['models.simulator.glacier_ckpt'])
             self.assertEqual(tasks.missing_assets('retrieve_atlas', config), [])
@@ -332,7 +392,7 @@ class TaskTest(unittest.TestCase):
         config = {'_config_path': '/c/c.yaml', 'models': {'simulator': {'cuda_devices': '0,1', 'num_gpu_workers': 4}}}
         self.assertEqual(tasks._simulator_options(config, 'iceberg', '5')['num_gpu_workers'], 2)
         self.assertEqual(tasks._simulator_options(config, 'iceberg', '5')['cuda_devices'], '5')
-        self.assertEqual(tasks._simulator_options(config, 'iceberg', None)['num_gpu_workers'], 1)
+        self.assertEqual(tasks._simulator_options(config, 'iceberg', None)['num_gpu_workers'], 2)
 
     def test_prediction_summary_keeps_the_strongest_peaks(self):
         result = {'model': 'ICEBERG', 'predictions': [{'smiles': 'C', 'adduct': '[M+H]+', 'annotated_peaks': None,

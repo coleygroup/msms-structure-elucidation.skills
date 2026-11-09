@@ -22,6 +22,8 @@ def kubectl(settings: dict, *args: str, **kwargs) -> subprocess.CompletedProcess
 
 def job_manifest(settings: dict, name: str, command: list[str], kind: str = 'gpu') -> dict:
     """Build a finite Job; image, mounts, resource names and affinity are user configuration."""
+    if kind != 'gpu' and settings.get('cpu'):
+        settings = {**settings, **settings['cpu']}
     if not settings.get('image'):
         raise ValueError('mcp.kubernetes.image must contain the installed package and model runtime')
     if int(settings.get('deadline_seconds', 7200)) < 1 or int(settings.get('gpus', 1)) < 1:
@@ -41,9 +43,14 @@ def job_manifest(settings: dict, name: str, command: list[str], kind: str = 'gpu
         'containers': [{'name': 'runner', 'image': settings['image'],
         'command': [*settings.get('command_prefix', []), *command], 'resources': resources, 'volumeMounts': settings.get('volume_mounts', []),
         'env': settings.get('env', [])}], 'volumes': settings.get('volumes', [])}
+    runtime_deadline = settings.get('runtime_deadline_seconds')
+    if runtime_deadline is not None:
+        if int(runtime_deadline) < 1:
+            raise ValueError('Kubernetes runtime deadline must be positive')
+        pod['activeDeadlineSeconds'] = int(runtime_deadline)
     for key in ('nodeSelector', 'affinity', 'tolerations', 'imagePullSecrets', 'serviceAccountName'):
         if settings.get(key):
-            pod[key] = settings[key]
+            pod[key] = json.loads(json.dumps(settings[key]))
     if settings.get('working_dir'):
         pod['containers'][0]['workingDir'] = settings['working_dir']
     return {'apiVersion': 'batch/v1', 'kind': 'Job',
@@ -119,7 +126,7 @@ class KubernetesBackend:
 
     def pump(self) -> None:
         """Only the MCP coordinator uses the API; CPU pods publish requests on shared storage."""
-        if not self.dispatcher or self.settings.get('external_scheduler'):
+        if not self.dispatcher:
             return
         with file_lock(self.store.root / 'kubernetes-scheduler.lock'):
             for row in self.store.active():
@@ -142,30 +149,46 @@ class KubernetesBackend:
     def submit(self, job_id: str) -> None:
         if not self.dispatcher:
             return
+        with file_lock(self.store.root / 'kubernetes-submission.lock'):
+            self._submit(job_id)
+
+    def _submit(self, job_id: str) -> None:
+        """Serialize direct and dispatcher admissions against the same allocation budget."""
+        if self.store.launch(job_id) and self.store.status(job_id)['state'] != 'queued':
+            return
         request = self.store.request(job_id)
         if request['task'] in WORKER_OWNED_TASKS:
             return
+        if request.get('kind') == 'gpu':
+            allocated = sum(row['job_id'] != job_id and row.get('kind') == 'gpu'
+                and self.store.launch(row['job_id']).get('backend') == self.name
+                for row in self.store.active())
+            if allocated >= self.capacity():
+                return
         if request.get('kind') != 'gpu':
             live = sum(r.get('kind') != 'gpu' and r['state'] in ('submitted', 'running', 'done')
-                       and self.store.launch(r['job_id']).get('backend') not in ('feature-pipeline','feature-worker','cpu-worker')
+                       and self.store.launch(r['job_id']).get('backend') not in VIRTUAL_BACKENDS
                        for r in self.store.active())
             if live >= self.max_live_pipelines or not self.admission.admit(job_id):
                 return
         from msms_structure_elucidation.mcp.backends import runner_command
         folder = self.store.path(job_id)
-        name = 'msms-' + job_id.replace('_', '-')
+        attempt = int(self.store.launch(job_id).get('kubernetes_attempt', 0))
+        name = 'msms-' + job_id.replace('_', '-') + (f'-r{attempt}' if attempt else '')
         manifest = job_manifest(self.settings, name, runner_command(folder, self.settings.get('python', 'python')),
                                 self.store.request(job_id).get('kind', 'gpu'))
+        rejected = self.store.launch(job_id).get('rejected_nodes', [])
+        if rejected:
+            pod = manifest['spec']['template']['spec']
+            affinity = pod.setdefault('affinity', {}).setdefault('nodeAffinity', {})
+            required = affinity.setdefault('requiredDuringSchedulingIgnoredDuringExecution', {})
+            for term in required.setdefault('nodeSelectorTerms', [{}]):
+                term.setdefault('matchExpressions', []).append({'key':'kubernetes.io/hostname',
+                    'operator':'NotIn', 'values':rejected})
         write_json(folder / 'kubernetes-job.json', manifest)
         # Record the deterministic name before submission, permitting recovery after connection loss.
-        self.store.set_launch(job_id, backend=self.name, kubernetes_job=name)
-        if self.settings.get('external_scheduler'):
-            if self.config.get('mcp',{}).get('feature_worker'):
-                marker = self.store.root/'external-scheduler'
-                marker.mkdir(exist_ok=True)
-                (marker/job_id).touch()
-            self.store.set_status(job_id, 'submitted', kubernetes_job=name, submitted=now())
-            return
+        self.store.set_launch(job_id, backend=self.name, kubernetes_job=name,
+                              kubernetes_attempt=attempt, rejected_nodes=rejected)
         result = kubectl(self.settings, 'create', '-f', '-', input=json.dumps(manifest))
         if result.returncode and 'AlreadyExists' not in result.stderr:
             raise RuntimeError(f'Kubernetes submission failed: {result.stderr[-2000:]}')
@@ -189,6 +212,40 @@ class KubernetesBackend:
         self.pump()
         return self._poll(job_id)
 
+    def _retry_allocation(self, job_id: str, records: dict) -> dict | None:
+        """Retry a rejected GPU allocation only when no scientific container started."""
+        pods = records['pods'].get('items', [])
+        def rejected(pod):
+            status = pod.get('status', {})
+            message = status.get('message', '')
+            started = any(c.get('started') or c.get('state', {}).get('running') or
+                c.get('state', {}).get('terminated', {}).get('startedAt')
+                for c in status.get('containerStatuses', []))
+            return (status.get('reason') == 'UnexpectedAdmissionError' and not started and
+                    'Allocate failed' in message and 'devices unavailable' in message and
+                    bool(pod.get('spec', {}).get('nodeName')))
+        if self.store.request(job_id).get('kind') != 'gpu' or not pods or not all(map(rejected, pods)):
+            return None
+        limit = int(self.settings.get('infrastructure_retries', 2))
+        if not 0 <= limit <= 8:
+            raise ValueError('Kubernetes infrastructure_retries must be between zero and eight')
+        launch = self.store.launch(job_id)
+        attempt = int(launch.get('kubernetes_attempt', 0))
+        if attempt >= limit:
+            return None
+        folder = self.store.path(job_id)
+        for label, value in records.items():
+            (folder / f'kubernetes-attempt-{attempt}-{label}.txt').write_text(
+                value if isinstance(value, str) else json.dumps(value, indent=2))
+        manifest = folder / 'kubernetes-job.json'
+        if manifest.is_file():
+            (folder / f'kubernetes-attempt-{attempt}-manifest.json').write_bytes(manifest.read_bytes())
+        nodes = sorted(set(launch.get('rejected_nodes', [])) |
+                       {p['spec']['nodeName'] for p in pods})
+        self.store.set_launch(job_id, **{**launch, 'kubernetes_attempt':attempt+1, 'rejected_nodes':nodes})
+        return self.store.set_status(job_id, 'queued', phase='gpu_queue',
+            infrastructure_retries=attempt+1, scheduler_state='Retrying pre-start GPU allocation rejection')
+
     def _poll(self, job_id: str) -> dict:
         status = self.store.status(job_id)
         if not self.dispatcher:
@@ -197,7 +254,7 @@ class KubernetesBackend:
             return status
         if status['state'] == 'done' and status.get('scheduler_confirmed'):
             return status
-        if self.settings.get('external_scheduler'):
+        if status['state'] == 'queued':
             return status
         name = self.store.launch(job_id).get('kubernetes_job')
         if not name or status['state'] in ('failed', 'cancelled'):
@@ -208,7 +265,11 @@ class KubernetesBackend:
         job = json.loads(result.stdout)
         conditions = {c['type'] for c in job.get('status', {}).get('conditions', []) if c['status'] == 'True'}
         if conditions & {'Complete', 'Failed'}:
-            records = self.archive(job_id)
+            records = self.archive(job_id, require_logs='Complete' in conditions)
+            if 'Failed' in conditions:
+                retried = self._retry_allocation(job_id, records)
+                if retried is not None:
+                    return retried
             pods = records['pods'].get('items', [])
             success = bool(pods) and all(p.get('status', {}).get('phase') == 'Succeeded' and
                 bool(p['status'].get('containerStatuses')) and all(
@@ -226,8 +287,6 @@ class KubernetesBackend:
 
     def cleanup(self, job_id: str) -> None:
         """Called only after collection is acknowledged by the coordinator."""
-        if self.settings.get('external_scheduler'):
-            return
         self.archive(job_id)
         result = kubectl(self.settings, 'delete', 'job', self.store.launch(job_id)['kubernetes_job'], '--wait=true')
         if result.returncode:
@@ -237,7 +296,7 @@ class KubernetesBackend:
         if not self.dispatcher:
             return self.store.set_status(job_id, self.store.status(job_id)['state'], cancel_requested=True)
         name = self.store.launch(job_id).get('kubernetes_job')
-        if name and not self.settings.get('external_scheduler'):
+        if name:
             self.archive(job_id, require_logs=False)
             result = kubectl(self.settings, 'delete', 'job', name, '--wait=true', '--ignore-not-found=true')
             if result.returncode:
@@ -245,8 +304,6 @@ class KubernetesBackend:
         return self.store.set_status(job_id, 'cancelled', finished=now())
 
     def describe(self) -> dict:
-        if self.settings.get('external_scheduler'):
-            return {'backend': self.name, 'availability': 'scheduler-controlled'}
         inventory = {}
         for label, args in {'quota': ('get', 'resourcequota', '-o', 'json'),
                             'nodes': ('get', 'nodes', '-o', 'json'),

@@ -27,11 +27,45 @@ def read_yaml(source: Path) -> dict:
 
 
 def overlay(base: dict, update: dict) -> None:
+    # A local legacy total must override the shipped per-GPU default, and vice versa.
+    if 'num_gpu_workers' in update and 'gpu_workers_per_gpu' not in update:
+        base.pop('gpu_workers_per_gpu', None)
+    if 'gpu_workers_per_gpu' in update:
+        base.pop('num_gpu_workers', None)
     for key, value in update.items():
         if isinstance(value, dict) and isinstance(base.get(key), dict):
             overlay(base[key], value)
         else:
             base[key] = value
+
+
+def gpu_workers_per_gpu(profile: dict, default: int = 2, devices=None) -> int:
+    """Resolve explicit per-GPU concurrency, retaining old total-based configuration."""
+    value = profile.get('gpu_workers_per_gpu')
+    if value is None:
+        value = profile.get('num_gpu_workers', default)
+        if 'num_gpu_workers' in profile and devices:
+            count = len(devices) if isinstance(devices, (list, tuple)) else len(str(devices).split(','))
+            value = max(1, int(value) // count)
+    if isinstance(value, bool) or int(value) != value or int(value) < 1:
+        raise ValueError('gpu_workers_per_gpu must be a positive integer')
+    return int(value)
+
+
+def simulator_profile(simulator: dict, model: str) -> dict:
+    """Select one model's tuning while accepting the earlier flat ICEBERG profile."""
+    return simulator.get(model, simulator if model == 'iceberg' else {})
+
+
+def normalize_model_profiles(config: dict) -> None:
+    """Move earlier flat ICEBERG tuning into its own profile before merging configuration layers."""
+    simulator = config.get('models', {}).get('simulator', {})
+    keys = ('batch_size', 'num_cpu_workers', 'num_gpu_workers', 'gpu_workers_per_gpu',
+            'shard_size', 'spectra_per_second')
+    legacy = {key: simulator.pop(key) for key in keys if key in simulator}
+    if legacy:
+        overlay(legacy, simulator.get('iceberg', {}))
+        simulator['iceberg'] = legacy
 
 
 def settings(path: str | None = None) -> dict:
@@ -41,9 +75,12 @@ def settings(path: str | None = None) -> dict:
     if not source.is_file():
         raise FileNotFoundError(f'Workflow config not found: {source}')
     data = read_yaml(source)
+    normalize_model_profiles(data)
+    snapshot = source.suffix.lower() == '.json' and bool(data.get('_config_path'))
     digest = hashlib.sha256(source.read_bytes())
     if not explicit and LOCAL_CONFIG.is_file():
         local = read_yaml(LOCAL_CONFIG)
+        normalize_model_profiles(local)
         profile = local.get('host_profile') or {}
         # Under Slurm the profile describes a compute node, never the login node reading it.
         scheduled = (local.get('mcp') or {}).get('backend') == 'slurm'
@@ -53,8 +90,12 @@ def settings(path: str | None = None) -> dict:
         overlay(data, local)
         digest.update(LOCAL_CONFIG.read_bytes())
         data['_local_config_path'] = str(LOCAL_CONFIG)
-    data['_config_path'] = str(source)
-    data['_config_digest'] = digest.hexdigest()
+    # Job snapshots retain the origin of relative asset paths and the accepted configuration identity.
+    if not snapshot:
+        data['_config_path'] = str(source)
+        data['_config_digest'] = digest.hexdigest()
+    else:
+        data.setdefault('_config_digest', digest.hexdigest())
     return data
 
 

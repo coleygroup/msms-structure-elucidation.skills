@@ -1,5 +1,7 @@
 # Keep a batch review queue moving
 
+Use this queue only when [agent analysis by batch size](../../../../docs/agent-analysis-policy.md) or an explicit scoped user instruction enables reviews. Batches of 10 or more unknowns have no agent-review queue by default. Keep the original analysis count across worker chunks; reviewer count and delegation mode do not override this gate.
+
 Use this procedure whenever more than one feature needs evidence review. The coordinating agent drives the queue while monitoring prediction jobs; MCP prediction workers do not dispatch LLM reviewers. Keep the queue in coordinator-owned records under the analysis output directory, such as `review_queue.json`. Reuse an existing analysis ledger when it can represent these records instead of creating competing workflow state.
 
 ## Discover and track work
@@ -23,7 +25,7 @@ Each initial assessment still follows the full evidence-review checklist: inspec
 
 Record additional raw-data QC, acquisition/adduct investigations, second opinions and selected de novo/proposal work as `followup` tasks linked to the feature and required inputs. When ready initial or required refresh reviews exist, use available review slots for that coverage before optional deeper investigations, unless the user explicitly prioritizes a follow-up. Launch authorized model jobs through their normal workflow when capacity permits; their execution need not block reviews of other features.
 
-If a missing input prevents the required assessment, preserve the concrete observations as a provisional draft and mark the task blocked with the missing dependency. Release the reviewer to the next ready feature. Requeue that assessment only when the needed evidence arrives or a scoped user decision resolves the blocker; do not repeatedly retry unchanged missing inputs. Provisional work remains incomplete and visible in workflow state. Weak structural evidence or unresolved isomers alone do not require endless re-review: a complete assessment can document those uncertainties and request the user's next-route choice.
+If a missing input prevents the required assessment, preserve the concrete observations as a provisional draft and mark the task blocked with the missing dependency. Release the reviewer to the next ready feature. Requeue that assessment only when the needed evidence arrives or a scoped user decision resolves the blocker; do not repeatedly retry unchanged missing inputs. Provisional work remains incomplete and visible in workflow state. Weak structural evidence or unresolved isomers alone do not require endless re-review: a complete assessment can document those uncertainties. Retain next-route questions for small analyses or an explicit request; a large-batch review opt-in does not require de novo follow-up.
 
 Optional proposals and FRIGID still require the applicable user selection. A follow-up queue entry is not authorization to run them. Reassess the feature when a selected route produces new scored candidates. Keep its baseline assessment and provenance traceable.
 

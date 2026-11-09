@@ -9,6 +9,8 @@ Use when strong peaks remain unexplained, candidate structures are difficult to 
 
 In the elucidation workflow, automatic evidence assessment follows retrieval/scoring. Begin this skill's proposal phase only when the user selected the agent route or both routes for the affected entries, or directly requested these proposals. Respect a FRIGID-only or skip choice; ask about changing routes rather than switching automatically. Reuse a saved selection only within its recorded analysis/entry context.
 
+For an original batch of 10 or more unknowns, skip proposals by default; low scores do not start a proposal loop or a per-feature route question. Follow [agent analysis by batch size](../../../docs/agent-analysis-policy.md). An explicit proposal request enables the necessary agent evidence review for its identified features only; record that scoped review override in workflow state and leave other large-batch features disabled.
+
 A new proposal is a connectivity absent from the current candidate pool. Establishing that a molecule is absent from databases or the literature requires a separate search; do not claim chemical novelty from this workflow alone.
 
 ## Inputs and scoring handoff

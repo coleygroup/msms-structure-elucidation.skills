@@ -66,8 +66,14 @@ def inference_stages(store: JobStore) -> list[dict]:
             start, end = [datetime.datetime.strptime(s, '%Y-%m-%d %H:%M:%S,%f').replace(tzinfo=zone).timestamp()
                           for s in (stamps[0], stamps[-1])]
             with samples.open() as stream:
-                values = [float(row['utilization_pct']) for row in csv.DictReader(stream)
-                          if start <= float(row['time']) <= end]
+                rows = list(csv.DictReader(stream))
+            clock_shift = any(float(b['time']) < float(a['time']) for a,b in zip(rows,rows[1:]))
+            if clock_shift or (stage['runner_gpu_metrics'] or {}).get('wall_clock_regressions'):
+                stage['native_clock_warning'] = ('Wall clock regressed; native log timestamps cannot '
+                    'define a reliable inference window. Use monotonic GPU samples and runner duration.')
+                stages.append(stage)
+                continue
+            values = [float(row['utilization_pct']) for row in rows if start <= float(row['time']) <= end]
             stage['native_window'] = {'start_epoch': start, 'end_epoch': end,
                 'samples': len(values), 'mean_gpu_util_pct': statistics.mean(values) if values else None,
                 'includes_idle_samples': True,
@@ -90,7 +96,6 @@ def main() -> int:
     parser.add_argument('--requests', required=True, help='JSON list of {task, params, inputs}')
     parser.add_argument('--output', required=True)
     parser.add_argument('--gpu', type=int, required=True)
-    parser.add_argument('--backend', choices=['local', 'pool'], default='local')
     parser.add_argument('--history-jobs', type=int, default=0,
                         help='Completed metadata-only fixture jobs for a populated scheduler store')
     parser.add_argument('--timeout', type=float, default=3600)
@@ -103,7 +108,7 @@ def main() -> int:
     os.environ['MSMS_CONFIG'] = str(config_path)
     config = settings(str(config_path))
     config['_mcp_python'] = sys.executable
-    config['mcp']['backend'] = args.backend
+    config['mcp']['backend'] = 'local'
     config['_mcp_dispatcher'] = {'host': socket.gethostname(), 'pid': os.getpid()}
     # Keep the comparison on one explicitly selected physical GPU. The child's
     # backend sees the same restriction through this immutable config snapshot.
@@ -114,7 +119,7 @@ def main() -> int:
     if any(request['task'] in FEATURE_TASKS for request in requests):
         config['_mcp_feature_driver'] = True
     store = JobStore(root / 'jobs')
-    backend = backends.make_backend(args.backend, store, config, sys.executable)
+    backend = backends.make_backend('local', store, config, sys.executable)
     # Older revisions have no gpu_devices setting. Limit their GPU picker only
     # in the harness; resource scheduling and model code are otherwise unchanged.
     original = backends.free_gpus
@@ -185,14 +190,6 @@ def main() -> int:
                         '--query-compute-apps=gpu_uuid,pid,process_name,used_memory',
                         '--format=csv,noheader,nounits'], capture_output=True, text=True, check=True)
                     sessions = {store.launch(job).get('pid') for job in observed}
-                    if args.backend == 'pool':
-                        for job in observed:
-                            launch = store.launch(job)
-                            if launch.get('remote_job_id'):
-                                remote = Path(config['mcp']['servers'][launch['server']]['job_root'])
-                                receipt = remote / launch['remote_job_id'] / 'launch.json'
-                                if receipt.is_file():
-                                    sessions.add(json.loads(receipt.read_text()).get('pid'))
                     processes = []
                     for row in csv.reader(query.stdout.splitlines()):
                         if len(row) != 4 or row[0].strip() != uuid:
@@ -238,7 +235,7 @@ def main() -> int:
             'inference_stages': inference_stages(store),
             'request_phase_seconds': {job: store.status(job).get('phase_seconds', {}) for job in jobs},
             'cpu_output_stage':config.get('mcp',{}).get('feature_cpu_output',True),
-            'hardware': hardware, 'backend': args.backend, 'history_fixture_jobs': args.history_jobs,
+            'hardware': hardware, 'backend': 'local', 'history_fixture_jobs': args.history_jobs,
             'foreign_gpu_pids': sorted(foreign),
             'host_loadavg': list(os.getloadavg()) if hasattr(os, 'getloadavg') else None,
             'gpu_samples': len(active), 'gpu_mean_util_pct': sum(r[1] for r in active)/len(active) if active else None,

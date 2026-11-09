@@ -7,6 +7,7 @@ the earlier job and its result instead of running the model again.
 from __future__ import annotations
 
 import datetime
+import errno
 import hashlib
 import json
 import re
@@ -22,7 +23,7 @@ from msms_structure_elucidation.prediction_cache import file_lock
 ACTIVE = ('queued', 'submitted', 'running')
 FINISHED = ('done', 'failed', 'cancelled')
 WORKER_OWNED_TASKS = frozenset({'score_prepared_feature','publish_prediction_group','build_prediction_group'})
-VIRTUAL_BACKENDS = frozenset({'feature-pipeline','feature-worker','cpu-worker'})
+VIRTUAL_BACKENDS = frozenset({'feature-pipeline','cpu-worker'})
 _JOB_ID = re.compile(r'^[a-z_]+-[0-9a-f]{16}$')
 
 
@@ -52,13 +53,23 @@ def write_json(path: Path, data) -> None:
 
 
 def read_json(path: Path, default=None):
-    return json.loads(path.read_text()) if path.is_file() else default
+    """Reopen transient stale NFS handles; missing files retain their explicit default."""
+    for attempt in range(6):
+        try:
+            return json.loads(path.read_text())
+        except FileNotFoundError:
+            return default
+        except OSError as exc:
+            if exc.errno != getattr(errno, 'ESTALE', -1) or attempt == 5:
+                raise
+            time.sleep(.05 * 2**attempt)
 
 
 class JobStore:
     def __init__(self, root: Path):
         self.root = Path(root).expanduser().resolve()
         self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / 'active').mkdir(exist_ok=True)
 
     @staticmethod
     def job_id(task: str, params: dict) -> str:
@@ -122,8 +133,6 @@ class JobStore:
                             self._index(row['job_id'], row['state'], pending=True)
                         request = self.request(row['job_id'])
                         self._index_parent(row['job_id'], request['params'].get('_parent_job'))
-                        if row['state'] == 'done' and self.status(row['job_id']).get('remote_cleanup_pending'):
-                            self._index_cleanup(row['job_id'],self.status(row['job_id']))
                     write_json(ready, {'version': 1})
         rows = []
         for marker in (self.root / 'active').glob('*'):
@@ -161,11 +170,10 @@ class JobStore:
         return rows
 
     def has_active(self) -> bool:
-        """Keep execution or acknowledged-cleanup work alive without decoding requests."""
+        """Keep unfinished execution visible without decoding closed requests."""
         if not (self.root/'active-index-ready.json').is_file():
             self.active()
-        return any(folder.is_dir() and next(folder.iterdir(),None) is not None
-                   for folder in (self.root/name for name in ('active','worker-cleanup-pending','cleanup-pending')))
+        return next((self.root / 'active').iterdir(), None) is not None
 
     def scheduler_pending(self, job_id: str, status: dict | None = None) -> bool:
         """Keep runner results visible until Slurm/Kubernetes confirms successful termination."""
@@ -178,18 +186,8 @@ class JobStore:
 
     def status(self, job_id: str) -> dict:
         status = read_json(self.path(job_id) / 'status.json', {'state': 'queued'})
-        self._index_cleanup(job_id,status)
         return status
 
-    def _index_cleanup(self, job_id: str, status: dict) -> None:
-        """Recover cleanup indexes from durable flags, including migrated closed jobs."""
-        if status.get('state')=='done' and status.get('remote_cleanup_pending'):
-            name = 'worker-cleanup-pending' if self.launch(job_id).get('backend')=='feature-worker' else 'cleanup-pending'
-            folder = self.root/name
-            folder.mkdir(exist_ok=True)
-            marker = folder/job_id
-            if not marker.exists():
-                marker.touch(exist_ok=True)
 
     def set_status(self, job_id: str, state: str, **extra) -> dict:
         path = self.path(job_id) / 'status.json'
@@ -202,7 +200,6 @@ class JobStore:
             status = {**previous, **extra, 'state': state, 'updated': now()}
             write_json(path, status)
             self._index(job_id, state, self.scheduler_pending(job_id, status))
-            self._index_cleanup(job_id,status)
             return status
 
     def set_phase(self, job_id: str, phase: str, **extra) -> dict:

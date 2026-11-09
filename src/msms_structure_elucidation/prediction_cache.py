@@ -336,7 +336,8 @@ def predictions(root: Path, identity: dict, smiles: list[str], energies: list[in
             'predicted_spectra': 0, 'identity': identity}
     missing_molecules = [smi for smi in unique if any((smi, e) not in rows for e in requested)]
     if os.environ.get('MSMS_PREDICTION_CACHE_ONLY') == '1':
-        raise RuntimeError(f'Prepared scoring requires complete cached predictions: {len(missing_molecules)} structures missing')
+        raise RuntimeError(f'CPU scoring requires complete cached predictions: {len(missing_molecules)} structures missing. '
+                           'Use predict_and_score_candidates to obtain missing predictions before ranking.')
     from msms_structure_elucidation.mcp.pipeline import cache_wait_callbacks
     on_wait, on_acquired = cache_wait_callbacks()
     with nullcontext() if lease_held else candidate_guard(folder, missing_molecules, on_wait, on_acquired):

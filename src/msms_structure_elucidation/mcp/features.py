@@ -18,16 +18,17 @@ import time
 import uuid
 import math
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from msms_structure_elucidation.mcp.jobs import ACTIVE, FINISHED, JobStore, now, read_json, write_json, timestamp
 from msms_structure_elucidation.prediction_cache import digest, file_lock, cache_busy
-from msms_structure_elucidation.mcp.network import NetworkQueue, Pending
 from msms_structure_elucidation.mcp.conditions import snapshot_config, condition_config
 from msms_structure_elucidation.mcp import batches
 
 FEATURE_TASKS = {'elucidate_feature', 'search_pubchem_formulas', 'search_pubchem_mass', 'retrieve_atlas'}
 STAGE_TASKS = {'prepare_feature_list', 'score_prepared_feature', 'publish_prediction_list', 'publish_prediction_group', batches.BUILD_TASK}
+QUEUE_LOCK = Path('feature-queue') / 'owner-tick.lock'
 
 
 def balanced_lists(features: list[str], workers: int) -> list[list[str]]:
@@ -108,8 +109,7 @@ class FeatureBackend:
         from msms_structure_elucidation.mcp.cpu_pool import limits
         budgets = limits(self.config.get('mcp', {}))
         description = self.core.describe() if self.owner else read_json(self.store.root / 'feature-backend-info.json', {
-            'backend': self.core.name, 'status': 'Backend inventory pending',
-            'configured_servers': sorted(self.config.get('mcp', {}).get('servers', {}))})
+            'backend': self.core.name, 'status': 'Backend inventory pending'})
         return {**description, 'feature_pipeline': {
             'enabled': True, 'driver': read_json(self.store.root / 'feature-service.json', {}),
             'cpu_workers': sum(budgets.values()),
@@ -135,7 +135,9 @@ class Controller:
         self.root.mkdir(exist_ok=True)
         self.database = self.root / 'queue.sqlite3'
         self.leases = {}
-        self.publications = NetworkQueue(1, 2) if self.config.get('mcp', {}).get('feature_async_publication', True) else None
+        self.publications = ThreadPoolExecutor(max_workers=2, thread_name_prefix='msms-cache') \
+            if self.config.get('mcp', {}).get('feature_async_publication', True) else None
+        self.publication_futures = {}
         with closing(self.connect()) as db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS features (id TEXT PRIMARY KEY, prepared TEXT, score_job TEXT);
@@ -160,7 +162,7 @@ class Controller:
         return connection
 
     def _status(self, job: str) -> dict:
-        """Read the once-per-tick backend reconciliation; do not recursively pump the whole fleet."""
+        """Read the once-per-tick backend reconciliation without recursive scheduling."""
         status = self.store.status(job)
         return {**status, 'state': 'running'} if self.store.scheduler_pending(job, status) else status
 
@@ -172,7 +174,7 @@ class Controller:
 
     def pump(self) -> None:
         """One owner progresses independent preparation, prediction and scoring stages."""
-        with file_lock(self.root / 'owner-tick.lock', blocking=False) as acquired:
+        with file_lock(self.store.root / QUEUE_LOCK, blocking=False) as acquired:
             if not acquired:
                 return
             from msms_structure_elucidation.mcp.cpu_pool import recover
@@ -185,7 +187,7 @@ class Controller:
             self._prepare_outputs(self.store.active())
             with closing(self.connect()) as db:
                 ingested = 0
-                limit = int(self.config.get('mcp', {}).get('feature_ingest_per_tick', 4))
+                limit = int(self.config.get('mcp', {}).get('feature_ingest_per_tick', 32))
                 if limit < 1:
                     raise ValueError('feature_ingest_per_tick must be positive')
                 for feature in features:
@@ -378,7 +380,7 @@ class Controller:
             if status['state']!='done':
                 return False
             write_json(self.store.path(job)/'cache-publication.json',self.store.result(publication))
-            if self.config.get('mcp',{}).get('feature_worker') and self.config['mcp'].get('feature_cleanup_native_outputs',True):
+            if self.config.get('mcp', {}).get('cleanup_native_outputs', True):
                 if folder.is_dir() and folder.name=='native_outputs' and folder.resolve().is_relative_to(self.store.path(job).resolve()):
                     import shutil
                     shutil.rmtree(folder)
@@ -386,10 +388,19 @@ class Controller:
             return True
         action = lambda: publish(folder, Path(params['raw_cache_root']), params['raw_cache_identity'],
                                  params['arguments']['smiles'], params['arguments']['energies'])
-        try:
-            receipt = self.publications.call(('publish', job), action, transfer=True) if self.publications else action()
-        except Pending:
-            return False
+        if self.publications:
+            future = self.publication_futures.get(job)
+            if future is None:
+                if len(self.publication_futures) >= 2:
+                    return False
+                future = self.publications.submit(action)
+                self.publication_futures[job] = future
+            if not future.done():
+                return False
+            del self.publication_futures[job]
+            receipt = future.result()
+        else:
+            receipt = action()
         write_json(self.store.path(job) / 'cache-publication.json', receipt)
         self._release(job)
         return True
@@ -541,7 +552,7 @@ class Controller:
     def close(self) -> None:
         """Settle cache publication and release candidate leases on driver shutdown."""
         if self.publications:
-            self.publications.close()
+            self.publications.shutdown(wait=True)
         for job in list(self.leases):
             self._release(job)
 
@@ -653,8 +664,7 @@ def prepare_list(job_dir: Path, config: dict) -> dict:
         # Import the decoder once per CPU service and reuse it across ready groups.
         from ms_pred import common
     active_at = time.monotonic()
-    local = config.get('mcp',{}).get('backend','local')=='local' or (
-        config.get('mcp',{}).get('backend')=='pool' and config['mcp'].get('coordinator_backend','local')=='local')
+    local = config.get('mcp', {}).get('backend', 'local') == 'local'
     def progress(accepting=True):
         write_json(job_dir/'worker-progress.json',{'accepting':accepting,'heartbeat':time.time(),
             'processed_features':len(done),'prepared_features':len(prepared_ids),'scored_features':len(scored),
@@ -829,10 +839,13 @@ def main() -> int:
             'host': socket.gethostname(), 'heartbeat': time.time(), 'phase': 'starting'})
         idle = time.monotonic()
         inventory_at = 0.
+        inventory_seconds = float(config.get('mcp', {}).get('inventory_seconds', 60))
+        if inventory_seconds <= 0:
+            raise ValueError('inventory_seconds must be positive')
         try:
             while not stopping and not (store.root / 'scheduler-stop.json').exists():
                 backend.pump()
-                if time.monotonic() - inventory_at >= float(config.get('mcp', {}).get('poll_seconds', 15)):
+                if time.monotonic() - inventory_at >= inventory_seconds:
                     write_json(store.root / 'feature-backend-info.json', backend.describe())
                     inventory_at = time.monotonic()
                 rows = store.active()

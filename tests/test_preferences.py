@@ -34,14 +34,14 @@ class PreferenceTests(unittest.TestCase):
         self.call('--set', 'feature_detect.backend', 'mzmine', '--answer', 'feature_finder', 'mzmine')
         saved = config.read_yaml(self.path)
         self.assertEqual(saved['models']['simulator']['gen_ckpt'], 'keep.ckpt')
-        self.assertEqual(saved['models']['simulator']['batch_size'], 32)
+        self.assertEqual(saved['models']['simulator']['iceberg']['batch_size'], 32)
         hostsetup.save_local({'models': {'simulator': {'batch_size': 64}}}, self.path)
         self.assertEqual(self.call('--get', 'feature_finder')['answer'], 'mzmine')
         self.assertEqual(config._simple_yaml(self.path.read_text()), config.read_yaml(self.path))
         with patch.object(config, 'LOCAL_CONFIG', self.path):
             merged = config.settings()
         self.assertEqual(merged['feature_detect']['backend'], 'mzmine')
-        self.assertEqual(merged['models']['simulator']['batch_size'], 64)
+        self.assertEqual(merged['models']['simulator']['iceberg']['batch_size'], 64)
         self.assertEqual(preferences.confirmed_answer(merged, 'feature_finder'), 'mzmine')
 
     def test_dataset_answer_requires_scope_and_input_context(self):

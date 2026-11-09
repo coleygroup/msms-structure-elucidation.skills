@@ -382,22 +382,22 @@ class MassWorkflowTests(unittest.TestCase):
         params = {'spectrum_path': str(self.spec), 'collision_unit': 'eV', 'model': 'glacier',
                   'ppm': 5, 'top_k': 10, 'elements': 'CHNOPS', 'shard_size': 3}
 
-        def run(command, **kwargs):
-            self.assertIn('--mass-only', command)
-            for flag, value in (('--model', 'glacier'), ('--ms1-ppm', '5'), ('--cuda-devices', '2'),
-                                ('--checkpoint', str(self.root / 'glacier.ckpt'))):
-                self.assertEqual(command[command.index(flag) + 1], value)
+        def run(args):
+            self.assertTrue(args.mass_only)
+            self.assertEqual((args.model, args.ms1_ppm, args.cuda_devices), ('glacier', 5, '2'))
+            saved = json.loads(Path(args.config).read_text())
+            self.assertEqual(saved['models']['simulator']['glacier_ckpt'], str(self.root / 'glacier.ckpt'))
             out = job / 'retrieval'
             out.mkdir(exist_ok=True)
             (out / 'retrieval.json').write_text(json.dumps({'status': 'ranked', 'formula': 'C2H6O'}))
-            return SimpleNamespace(returncode=0)
+            return 0
 
-        with patch.object(tasks.subprocess, 'run', side_effect=run):
+        with patch.object(cli, 'run', side_effect=run):
             result = tasks.search_pubchem_mass(params, job, config, '2', io.StringIO())
         self.assertEqual(result['status'], 'ranked')
         self.assertTrue(Path(result['retrieval_path']).is_file())
-        with patch.object(tasks.subprocess, 'run', return_value=SimpleNamespace(returncode=1)):
-            with self.assertRaisesRegex(RuntimeError, 'exited with 1'):
+        with patch.object(cli, 'run', return_value=1):
+            with self.assertRaisesRegex(RuntimeError, r'failed \(1\)'):
                 tasks.search_pubchem_mass(params, job, config, '2', io.StringIO())
 
 

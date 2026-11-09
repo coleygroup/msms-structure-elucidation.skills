@@ -56,6 +56,6 @@ The `.ms` representation uses explicit metadata and exactly one observed collisi
 150.0 5
 ```
 
-With `stepped_collision_energies` present, the scalar block label identifies the measured block; it does not limit scoring to that energy. The complete component list controls prediction and merging. Run `run`, `batch`, `review`, or MCP `score_candidates` with the verified collision unit as usual. Keep distinct stepped schemes in separate `.ms` inputs.
+With `stepped_collision_energies` present, the scalar block label identifies the measured block; it does not limit scoring to that energy. The complete component list controls prediction and merging. Run `run`, `batch`, `review`, or MCP `predict_and_score_candidates` with the verified collision unit as usual. Keep distinct stepped schemes in separate `.ms` inputs.
 
 For forward prediction without an experimental spectrum, pass `--stepped` to the `msms-predict/scripts/predict_msms.py` launcher, or `stepped: true` to MCP `predict_spectra`, together with the explicit energy list and unit. Component spectra and a `stepped` combined spectrum are returned. Without that flag, predictions stay energy-resolved.

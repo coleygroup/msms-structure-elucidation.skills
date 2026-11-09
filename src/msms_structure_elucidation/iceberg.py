@@ -49,7 +49,8 @@ def run_prepared(manifest: Path, arguments: dict) -> Path:
         '--dataset-labels', str(labels), '--gen-checkpoint', arguments['gen_checkpoint'],
         '--inten-checkpoint', arguments['inten_checkpoint'], '--save-dir', str(folder),
         '--batch-size', str(arguments['batch_size']), '--num-cpu-workers', str(arguments['num_cpu_workers']),
-        '--num-gpu-workers', str(arguments['num_gpu_workers']), '--sparse-out', '--sparse-k', '100',
+        '--num-gpu-workers', str(arguments['num_gpu_workers'] * max(1, len(arguments['cuda_devices'].split(','))
+            if arguments.get('cuda_devices') else 1)), '--sparse-out', '--sparse-k', '100',
         '--max-nodes', '100', '--threshold', '0.1', '--adduct-shift']
     environment = dict(os.environ)
     if arguments['cuda_devices']:

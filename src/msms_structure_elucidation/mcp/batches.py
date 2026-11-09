@@ -142,6 +142,9 @@ def plan(controller, db: sqlite3.Connection, limit: int, budget: int) -> None:
     maximum = int(settings.get('max_group_candidates',131072))
     if maximum<1:
         raise ValueError('max_group_candidates must be positive')
+    live = db.execute("SELECT COUNT(*) FROM groups WHERE state NOT IN ('done','failed','cancelled')").fetchone()[0]
+    if live >= limit or budget < 1:
+        return
     occupied = defaultdict(set)
     for (job,) in db.execute("SELECT job FROM groups WHERE state NOT IN ('done','failed','cancelled')"):
         params = controller.store.request(job)['params']
@@ -186,9 +189,8 @@ def plan(controller, db: sqlite3.Connection, limit: int, budget: int) -> None:
             bucket['parts'].extend({'condition':key,'prepared':prepared,'energies':list(energies),
                                    'smiles':values} for prepared,values in by_path.items())
     db.commit()
-    live = db.execute("SELECT COUNT(*) FROM groups WHERE state NOT IN ('done','failed','cancelled')").fetchone()[0]
     preparing = any(controller.store.launch(row['job_id']).get('backend')=='feature-pipeline' and
-                    not (controller.store.path(row['job_id'])/'retrieval/ready.json').is_file()
+                    not db.execute('SELECT 1 FROM features WHERE id=?',(row['job_id'],)).fetchone()
                     for row in controller.store.active())
     holds = controller.root/'batch-coalescing.json'
     first_seen = read_json(holds,{})

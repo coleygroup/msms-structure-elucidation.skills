@@ -88,7 +88,8 @@ def instruction_location(root: Path, relative: str) -> str:
 
 
 def start(root: Path, session_id: str, run_id: str, features: list[str], output: Path,
-          inputs: list[str] | None = None) -> Path:
+          inputs: list[str] | None = None, *, agent_review: str = 'auto',
+          policy_evidence: str | None = None) -> Path:
     """Register the full requested feature set before launching work."""
     if not run_id.strip() or not (features or inputs) or any(not str(item).strip() for item in features + (inputs or [])):
         raise ValueError('A run ID and nonempty feature or input IDs are required.')
@@ -97,10 +98,19 @@ def start(root: Path, session_id: str, run_id: str, features: list[str], output:
     path = state_path(root, session_id, run_id)
     if path.exists():
         raise ValueError(f'Run already registered; update/resume its existing state: {path}')
+    policy = {'mode': agent_review}
+    if agent_review != 'auto':
+        if not policy_evidence:
+            raise ValueError('An agent-review override needs --policy-evidence for the user instruction.')
+        readable(root, policy_evidence)
+        policy.update(source='user', reason='Explicit user-selected agent-review policy.',
+                      evidence=[policy_evidence])
+    review_required(root, policy, default=None)
     data = {
         'schema_version': SCHEMA_VERSION, 'session_id': session_id, 'run_id': run_id,
         'project_root': str(root), 'started_at': now(), 'status': 'active',
         'features_finalized': bool(features), 'input_ids': inputs or [],
+        'agent_review': policy,
         'prerequisites': {name: {'status': 'pending', 'reason': '', 'evidence': []}
                           for name in PREREQUISITES},
         'features': {item: {'outcome': 'pending', 'result': '', 'review': ''} for item in features},
@@ -110,7 +120,8 @@ def start(root: Path, session_id: str, run_id: str, features: list[str], output:
     write_json(path, data)
     write_json(path.with_name('request.json'), {'run_id': run_id, 'session_id': session_id,
                                                'feature_ids': features, 'input_ids': inputs or [],
-                                               'started_at': data['started_at']})
+                                               'started_at': data['started_at'],
+                                               'initial_agent_review': policy})
     return path
 
 
@@ -167,9 +178,21 @@ def evidence(root: Path, record: dict, *, checked: set[Path] | None = None) -> N
                 checked.add(target)
 
 
-def review_result(root: Path, feature_id: str, feature: dict) -> dict:
-    """Require a substantive, final review tied to the current result bytes."""
-    review = readable(root, feature.get('review', ''), json_file=True)
+def review_required(root: Path, policy: dict, *, default: bool | None,
+                    checked: set[Path] | None = None) -> bool | None:
+    """Resolve automatic review or a documented user override for this scope."""
+    if not isinstance(policy, dict) or policy.get('mode', 'auto') not in {'auto', 'required', 'skip'}:
+        raise ValueError('agent_review must specify mode auto, required or skip.')
+    if policy.get('mode', 'auto') == 'auto':
+        return default
+    if policy.get('source') != 'user':
+        raise ValueError('An agent-review override requires a user instruction and evidence.')
+    evidence(root, policy, checked=checked)
+    return policy['mode'] == 'required'
+
+
+def completed_result(root: Path, feature: dict) -> dict:
+    """Check automated prediction/search coverage even when agent review is disabled."""
     result = readable(root, feature.get('result', ''), json_file=True)
     if not isinstance(result, dict):
         raise ValueError('The result must be a JSON object.')
@@ -182,6 +205,13 @@ def review_result(root: Path, feature_id: str, feature: dict) -> dict:
     if any(item.get('status') in {'error', 'failed', 'not_processed', 'blocked_model_assets'}
            for item in result.get('formula_results', [])):
         raise ValueError('The candidate search contains failed or unprocessed formulas.')
+    return result
+
+
+def review_result(root: Path, feature_id: str, feature: dict) -> dict:
+    """Require a substantive, final review tied to the current result bytes."""
+    review = readable(root, feature.get('review', ''), json_file=True)
+    result = completed_result(root, feature)
     if review.get('feature_id') != feature_id or review.get('coverage') != 'complete':
         raise ValueError('Review must identify this feature and have complete coverage.')
     result_path = artifact(root, feature['result']).resolve()
@@ -210,9 +240,10 @@ def review_result(root: Path, feature_id: str, feature: dict) -> dict:
     return review
 
 
-def route_issues(root: Path, feature: dict, review: dict, *, checked: set[Path] | None = None) -> list[str]:
+def route_issues(root: Path, feature: dict, review: dict, *, checked: set[Path] | None = None,
+                 require_choice: bool = True) -> list[str]:
     route = feature.get('denovo', {})
-    needed = review['weak_evidence'] or review['important_unexplained_peaks']
+    needed = require_choice and (review['weak_evidence'] or review['important_unexplained_peaks'])
     if not needed and not route:
         return []
     if route.get('choice') not in ROUTES or route.get('source') != 'user':
@@ -236,9 +267,10 @@ def route_issues(root: Path, feature: dict, review: dict, *, checked: set[Path] 
     return issues
 
 
-def feature_signature(root: Path, feature: dict) -> str:
+def feature_signature(root: Path, feature: dict, *, agent_review: bool = True,
+                      followup_choice: bool = True) -> str:
     """Cache validated evidence by file identity, size and nanosecond modification time."""
-    paths = [feature.get('result', ''), feature.get('review', '')]
+    paths = [feature.get('result', '')] + ([feature.get('review', '')] if agent_review else [])
     route = feature.get('denovo', {})
     paths.extend(route.get('evidence', []))
     for completed in route.get('routes', {}).values():
@@ -255,7 +287,7 @@ def feature_signature(root: Path, feature: dict) -> str:
             stamps.append((str(path), None))
             continue
         stamps.append((str(path.resolve()), stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
-    return hashlib.sha256(json.dumps([feature, stamps], sort_keys=True).encode()).hexdigest()
+    return hashlib.sha256(json.dumps([feature, stamps, agent_review, followup_choice], sort_keys=True).encode()).hexdigest()
 
 
 def inspect_state(path: Path, *, force: bool = False, stop_on_issue: bool = False) -> dict:
@@ -271,6 +303,7 @@ def inspect_state(path: Path, *, force: bool = False, stop_on_issue: bool = Fals
     def summary(allow_stop: bool = False, *, inspection_complete: bool = False) -> dict:
         return {'run_id': data['run_id'], 'status': status, 'allow_stop': allow_stop,
                 'complete': not issues, 'inspection_complete': inspection_complete, 'issues': issues,
+                'agent_analysis': analysis_policy,
                 'outcomes': dict(Counter(item.get('outcome', 'pending') for item in data['features'].values()))}
 
     cache_path = path.with_name('validation_cache.json')
@@ -295,6 +328,15 @@ def inspect_state(path: Path, *, force: bool = False, stop_on_issue: bool = Fals
     if not data.get('features_finalized') or not data.get('features'):
         add('prerequisite', 'feature_finding: Freeze the complete feature set after feature finding using set-features.')
     request = read_json(path.with_name('request.json'))
+    requested = request['feature_ids']
+    if not isinstance(requested, list) or len(set(requested)) != len(requested):
+        raise ValueError('Registered feature IDs must be a list of unique IDs.')
+    unknown_count = len(requested)
+    small_analysis = unknown_count < 10
+    default_review = small_analysis if unknown_count else None
+    run_review = review_required(root, data.get('agent_review', {}), default=default_review, checked=checked)
+    analysis_policy = {'unknown_count': unknown_count, 'agent_review_required': run_review,
+                       'denovo_default': 'user_choice_after_review' if small_analysis else 'skip'}
     if (set(request['feature_ids']) != set(data['features']) or
             request['session_id'] != data['session_id'] or request['run_id'] != data['run_id'] or
             request.get('input_ids', []) != data.get('input_ids', [])):
@@ -339,13 +381,15 @@ def inspect_state(path: Path, *, force: bool = False, stop_on_issue: bool = Fals
 
     ready_reviews = False
     for feature_id, feature in data['features'].items():
+        needs_review = bool(review_required(root, feature.get('agent_review', {}),
+                                           default=run_review, checked=checked))
         outcome = feature.get('outcome')
         if outcome not in OUTCOMES:
             add('feature', f'Feature outcome is {outcome!r}; finish or account for it.', feature_id)
             if short:
                 return summary()
             # A published result must be reviewed even if the state still says pending.
-            if feature.get('result') and artifact(root, feature['result']).is_file():
+            if needs_review and feature.get('result') and artifact(root, feature['result']).is_file():
                 ready_reviews = True
             continue
         if outcome in {'excluded', 'failed'}:
@@ -357,19 +401,23 @@ def inspect_state(path: Path, *, force: bool = False, stop_on_issue: bool = Fals
                 return summary()
             continue
         try:
-            signature = feature_signature(root, feature)
+            signature = feature_signature(root, feature, agent_review=needs_review, followup_choice=small_analysis)
             if not force and cache.get(feature_id) == signature:
                 next_cache[feature_id] = signature
                 continue
-            review = review_result(root, feature_id, feature)
+            if needs_review:
+                review = review_result(root, feature_id, feature)
+            else:
+                completed_result(root, feature)
+                review = {'weak_evidence': False, 'important_unexplained_peaks': False}
         except (OSError, ValueError, TypeError, AttributeError) as exc:
-            ready_reviews = True
-            add('review', str(exc), feature_id)
+            ready_reviews |= needs_review
+            add('review' if needs_review else 'feature', str(exc), feature_id)
             if short:
                 return summary()
             continue
         try:
-            route_problems = route_issues(root, feature, review, checked=checked)
+            route_problems = route_issues(root, feature, review, checked=checked, require_choice=small_analysis)
             for detail in route_problems:
                 add('route', detail, feature_id)
             if not route_problems:
@@ -446,6 +494,8 @@ def hook(payload: dict, root: Path) -> dict:
                    'before launching work with msms-workflow-guard start --session-id '
                    f'{session_id} --run-id <label> --feature <id> --output-dir <results>. '
                    f'Use {guide} for state, review and hold records. '
+                   'Count the original requested unknown set: below 10, keep agent reviews; '
+                   'at 10 or more, skip agent reviews, proposals and de novo by default unless explicitly requested. '
                    'Do not register ordinary questions, setup-only work or repository edits.')
         if resumed:
             context += (' Reassess these pending holds against the new user message before stopping: ' +
@@ -530,6 +580,9 @@ def parser() -> argparse.ArgumentParser:
     starter.add_argument('--input', action='append', default=[], help='input ID before feature finding settles')
     starter.add_argument('--feature-ids', help='JSON array of unique requested feature IDs')
     starter.add_argument('--output-dir', required=True)
+    starter.add_argument('--agent-review', choices=['auto', 'required', 'skip'], default='auto',
+                         help='auto: require agent reviews for fewer than 10 requested unknowns')
+    starter.add_argument('--policy-evidence', help='artifact recording an explicit agent-review override')
     enumerator = commands.add_parser('set-features', help='freeze all feature IDs once after feature finding')
     enumerator.add_argument('--state', required=True)
     enumerator.add_argument('--feature-ids', required=True, help='JSON array of unique feature IDs')
@@ -563,7 +616,8 @@ def main(argv: list[str] | None = None) -> int:
             if any(not isinstance(item, str) for item in features):
                 raise ValueError('Feature IDs must be strings.')
             output = artifact(root, args.output_dir).resolve()
-            path = start(root, args.session_id, args.run_id, features, output, args.input)
+            path = start(root, args.session_id, args.run_id, features, output, args.input,
+                         agent_review=args.agent_review, policy_evidence=args.policy_evidence)
             print(json.dumps({'state': str(path)}, indent=2))
             return 0
         if args.command == 'set-features':
@@ -597,6 +651,7 @@ def main(argv: list[str] | None = None) -> int:
             write_json(path.with_name('completion_receipt.json'), {
                 'run_id': data['run_id'], 'finished_at': data['finished_at'],
                 'status': data['status'], 'outcomes': result['outcomes'],
+                'agent_analysis': result['agent_analysis'],
                 'state_sha256': sha256(path), 'request_sha256': sha256(path.with_name('request.json')),
             })
             result['status'] = data['status']

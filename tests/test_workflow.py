@@ -18,6 +18,39 @@ config_module.LOCAL_CONFIG = Path(tempfile.gettempdir()) / 'msms-tests-no-local-
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_prepared_atlas_defers_entropy_ranking_without_requiring_model_weights(self):
+        from msms_structure_elucidation import preparation
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spectrum = root/'unknown.ms'
+            spectrum.write_text('>parentmass 47.0491\n>ionization [M+H]+\n>collision 20 eV\n31.0184 1\n')
+            mgf = root/'atlas.mgf'
+            mgf.write_text('BEGIN IONS\nSMILES=CCO\nADDUCT=[M+H]+\nEND IONS\n')
+            args = SimpleNamespace(input=str(spectrum),output_dir=str(root/'out'),formula='C2H6O',
+                model='iceberg',ms_pred_python='python',atlas_mgf=str(mgf),top_k=10,no_report=True,
+                collision_unit='eV',instrument='Orbitrap',prepare_only=True)
+            options = {'model':'iceberg','ms_pred_dir':'native','gen_checkpoint':None,'inten_checkpoint':None}
+            def prepare_worker(_,action,**kwargs):
+                self.assertEqual(action,'atlas-info','Preparation performed experimental ranking')
+                return {'library_structures':2,'missing_energies_ev':[],'smiles':['CCO','COC']}
+            with patch.object(cli,'_model_options',return_value=options), \
+                    patch.object(cli,'worker',side_effect=prepare_worker):
+                self.assertEqual(cli.run(args),0)
+            prepared = root/'out/prepared.json'
+            saved = json.loads(prepared.read_text())
+            self.assertEqual(saved['requests'],[])
+            self.assertEqual(saved['atlas_requests'],[{'formula':'C2H6O','mgf':str(mgf)}])
+            self.assertEqual(saved['result']['status'],'prepared')
+            with patch.object(cli,'worker',return_value={'candidates':[],'scored_structures':2}) as rank, \
+                    patch('msms_structure_elucidation.visualize.write_structure_cache'):
+                result = preparation.score(prepared,'python')
+            self.assertEqual(rank.call_args.args,('python','rank'))
+            self.assertEqual(rank.call_args.kwargs['mgf'],mgf)
+            self.assertEqual(rank.call_args.kwargs['experimental_unit'],'eV')
+            self.assertEqual(result['formula_results'][0]['scored_structures'],2)
+            self.assertEqual(result['scored_structures'],2)
+            self.assertTrue(result['prediction_complete'])
+
     def test_ms_preflight_and_report_route(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -96,6 +129,16 @@ class WorkflowTests(unittest.TestCase):
             result=json.loads((root/'output/retrieval.json').read_text())
             self.assertEqual(result['status'],'needs_formula')
             self.assertEqual(result['next_step'],'choose-formula-or-mass-search')
+
+    def test_formula_execution_error_is_not_an_empty_scientific_search(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(cli, 'worker', side_effect=RuntimeError('BUDDY runtime failed')):
+                with self.assertRaisesRegex(RuntimeError, 'Formula inference failed'):
+                    cli.run(self._run_args(root, pubchem_fallback=False))
+            result = json.loads((root / 'output/retrieval.json').read_text())
+            self.assertEqual(result['status'], 'error')
+            self.assertIn('BUDDY runtime failed', result['formula_inference_error'])
 
     def test_mass_tolerance_follows_instrument(self):
         from msms_structure_elucidation.spectrum import mass_tolerance

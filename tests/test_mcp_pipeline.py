@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -52,12 +53,14 @@ class PipelineSchedulingTests(unittest.TestCase):
         from msms_structure_elucidation.prediction_cache import source_fingerprint
         folder=self.store.root/'native/src/ms_pred';folder.mkdir(parents=True)
         params={'weights':{},'native_source':source_fingerprint(folder),'ms_pred_dir':str(folder.parent.parent),
-            'python':'scientific-python','arguments':{'model':'glacier'},'publish_raw_records':True,
+            'python':'scientific-python','arguments':{'model':'glacier','batch_size':128,'num_gpu_workers':1},'publish_raw_records':True,
             'defer_raw_publication':True}
         with patch('msms_structure_elucidation.cli.worker',return_value={'save_dir':'closed-native-files'}), \
+                patch('msms_structure_elucidation.mcp.metrics.sample',return_value=[]), \
                 patch('subprocess.run',side_effect=AssertionError('GPU job must not run the CPU exporter')):
             result=pipeline.inference(params,self.store.root,{},'0',None)
-        self.assertEqual(result,{'save_dir':'closed-native-files'})
+        self.assertEqual(result['save_dir'],'closed-native-files')
+        self.assertEqual(result['inference_execution']['effective_batch_size'],128)
 
     def test_output_service_uses_the_scientific_interpreter_without_gpu_visibility(self):
         import io
@@ -133,7 +136,9 @@ class PipelineSchedulingTests(unittest.TestCase):
             self.backend.pump()
             self.assertEqual(self.store.status(owner)['phase'], 'cpu_scoring')
         self.store.set_status(owner, 'done')
-        thread.join(3)
+        deadline = time.monotonic() + 3
+        while thread.is_alive() and time.monotonic() < deadline:
+            thread.join(.05)
         self.assertFalse(thread.is_alive())
         self.assertEqual(errors, [])
         self.assertTrue(acquired.is_set())
@@ -179,10 +184,11 @@ class StageBoundaryTests(unittest.TestCase):
                              [['A', 'B'], ['C', 'D'], ['E']])
             self.assertEqual(len(store.children(parent)), 3)
     def test_all_forward_prediction_routes_start_on_cpu(self):
-        for task in ('predict_spectra', 'score_candidates', 'search_pubchem_mass',
+        for task in ('predict_spectra', 'predict_and_score_candidates', 'search_pubchem_mass',
                      'search_pubchem_formulas', 'retrieve_atlas'):
             self.assertEqual(tasks.KINDS[task], 'pipeline')
         self.assertEqual(tasks.KINDS['model_inference'], 'gpu')
+        self.assertEqual(tasks.KINDS['score_candidates'], 'cpu')
 
     def test_real_detached_child_handoff_and_return_to_cpu(self):
         with tempfile.TemporaryDirectory() as tmp:

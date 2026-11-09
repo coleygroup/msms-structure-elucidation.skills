@@ -69,6 +69,25 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual(report['timezone_source'], 'runner')
             self.assertEqual(report['mean_gpu_util_pct'], 80)
 
+    def test_regressed_wall_clock_cannot_define_a_native_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JobStore(Path(tmp) / 'jobs')
+            job, _ = store.create('model_inference', {'arguments': {'smiles': ['CCO'],
+                'energies': [20]}}, kind='gpu')
+            folder = store.path(job)
+            (folder / 'log.txt').write_text(
+                '2026-11-05 12:00:01,000 INFO: 2 writer process(es)\n'
+                '2026-11-05 12:00:03,000 INFO: DONE 1 batches / 1 rows in 2.0s\n')
+            with (folder / 'gpu-samples.csv').open('w') as stream:
+                writer = csv.DictWriter(stream, fieldnames=['time', 'utilization_pct'])
+                writer.writeheader()
+                for stamp in [10, 9, 11]:
+                    writer.writerow({'time': stamp, 'utilization_pct': 80})
+            report = inference_stages(store)[0]
+            self.assertNotIn('native_window', report)
+            self.assertIn('Wall clock regressed', report['native_clock_warning'])
+            self.assertEqual(report['native_rows'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

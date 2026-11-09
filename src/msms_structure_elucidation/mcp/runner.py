@@ -1,8 +1,8 @@
 """Run one MCP job directory: python -m msms_structure_elucidation.mcp.runner <job_dir>.
 
-Both backends execute this, locally as a detached process and on Slurm inside the
-allocation. The GPUs a job may use arrive as CUDA_VISIBLE_DEVICES, set by the local
-backend or by the scheduler. A job that already has a result is not run again, so a
+Execution backends run this as a detached local process or inside a Slurm or
+Kubernetes allocation. Allowed GPUs come from the local backend or scheduler.
+A job that already has a result is not run again, so a
 requeued Slurm job is safe.
 """
 from __future__ import annotations
@@ -45,7 +45,8 @@ def main(argv: list[str] | None = None) -> int:
         os.environ[CONTEXT] = str(job_dir)
     else:
         os.environ.pop(CONTEXT, None)
-    store.set_phase(job_id, 'gpu_prediction' if request.get('kind') == 'gpu' else 'cpu_preparation')
+    store.set_phase(job_id, 'gpu_prediction' if request.get('kind') == 'gpu' else
+                    'cpu_scoring' if request['task'] == 'score_candidates' else 'cpu_preparation')
     with (job_dir / 'log.txt').open('a') as log:
         try:
             environment = config.get('mcp', {}).get('worker_environment', {})

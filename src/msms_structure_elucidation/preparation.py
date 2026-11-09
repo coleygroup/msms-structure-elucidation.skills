@@ -53,9 +53,6 @@ def record_request(out: Path, spectrum: Path, formula: str, unit: str,
                                       'num_cpu_workers','num_gpu_workers')},
         **{k:options.get(k, default) for k,default in {'num_writers':2,'num_h5_chunks':4,
             'feat_cache_size':256,'sparse_k':100}.items()})
-    if options['model'] == 'iceberg':
-        devices = str(options.get('cuda_devices') or '0').split(',')
-        arguments['num_gpu_workers'] = max(1,int(arguments['num_gpu_workers'])//len(devices))
     prepared_cache = root / 'prepared_entries'
     prepared_cache.mkdir(parents=True, exist_ok=True)
     from msms_structure_elucidation.mcp.raw_outputs import missing_groups
@@ -110,14 +107,16 @@ def record_request(out: Path, spectrum: Path, formula: str, unit: str,
 def publish(out: Path, result: dict, args: argparse.Namespace) -> None:
     """Publish ready.json last so dispatchers only see complete preparation files."""
     requests = sorted((out / 'preparation').glob('*.json'))
+    atlas_requests = [{'formula':row['formula'],'mgf':row['atlas_mgf']}
+                      for row in result['formula_results'] if row['status']=='prepared_atlas']
     formulas = {read_json(path)['formula'] for path in requests}
     for row in result['formula_results']:
         if row['formula'] in formulas:
             row.update(status='prepared', scored_structures=0)
-    if requests:
-        result.update(status='prepared', prediction_complete=False, scored_structures=0)
+    if requests or atlas_requests:
+        result.update(status='prepared', prediction_complete=not bool(requests), scored_structures=0)
     write_json(out / 'prepared.json', {'schema': 1, 'result': result,
-        'requests': [str(path) for path in requests], 'top_k': args.top_k or 10,
+        'requests': [str(path) for path in requests], 'atlas_requests':atlas_requests, 'top_k': args.top_k or 10,
         'shard_size': getattr(args, 'model_shard_size', None) or 4096,
         'no_report': getattr(args, 'score_no_report', args.no_report), 'config': getattr(args, 'config', None)})
     write_json(out / 'ready.json', {'schema': 1, 'prepared': str(out / 'prepared.json'),
@@ -139,6 +138,13 @@ def score(prepared: Path, python: str) -> dict:
     previous = os.environ.get('MSMS_PREDICTION_CACHE_ONLY')
     os.environ['MSMS_PREDICTION_CACHE_ONLY'] = '1'
     try:
+        for request in saved.get('atlas_requests', []):
+            ranked = cli.worker(python, 'rank', spectrum=Path(result['input']), mgf=Path(request['mgf']),
+                formula=request['formula'], top_k=saved['top_k'], experimental_unit=result['collision_unit'])
+            candidates.extend(ranked['candidates'])
+            record = next(row for row in result['formula_results'] if row['formula']==request['formula'])
+            record.update(scored_structures=ranked['scored_structures'],
+                          status='ranked' if ranked['candidates'] else 'no_comparable_candidates')
         for path in saved['requests']:
             request = read_json(Path(path))
             formula = request['formula']
@@ -161,13 +167,13 @@ def score(prepared: Path, python: str) -> dict:
             os.environ['MSMS_PREDICTION_CACHE_ONLY'] = previous
     if result['status'] == 'prepared':
         result['status'] = 'running'
+    result['scored_structures'] = sum(row.get('scored_structures',0) for row in result['formula_results'])
+    result['prediction_complete'] = True
     cli._finalize_result(result, data, candidates, None, result['search_mode'] == 'pubchem-mass',
         result['search_mode'] == 'pubchem-formulas', [], {}, saved['top_k'], out)
     cli._save(result, out, saved['no_report'])
-    from msms_structure_elucidation.config import settings
-    if settings().get('mcp',{}).get('feature_worker'):
-        from msms_structure_elucidation.visualize import write_structure_cache
-        write_structure_cache(result,out/'viewer_structures.json')
+    from msms_structure_elucidation.visualize import write_structure_cache
+    write_structure_cache(result, out / 'viewer_structures.json')
     return {**result, 'retrieval_path': str(out / 'retrieval.json'), 'report_path': str(out / 'report.html')}
 
 

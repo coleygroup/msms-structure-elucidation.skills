@@ -112,7 +112,7 @@ def recommend(host: dict) -> dict:
         if host['gpus']:
             notes.append('GPUs found but none has 4 GiB free; using CPU')
         return {'cuda_devices': None, 'batch_size': 4, 'num_cpu_workers': workers,
-                'num_gpu_workers': 1, 'shard_size': 256, 'notes': notes}
+                'gpu_workers_per_gpu': 1, 'shard_size': 256, 'notes': notes}
     best = max(g['memory_free_gb'] for g in candidates)
     # Use every GPU with nearly as much free memory as the best one; busy GPUs are skipped.
     chosen = sorted((g for g in candidates if g['memory_free_gb'] >= 0.9 * best), key=lambda g: g['index'])
@@ -127,7 +127,7 @@ def recommend(host: dict) -> dict:
         notes.append(f'GPU {smallest["index"]} is partly occupied; batch size is based on free memory')
     batch_size = anchor_batch_size(basis)
     return {'cuda_devices': ','.join(str(g['index']) for g in chosen), 'batch_size': batch_size,
-            'num_cpu_workers': min(16, threads), 'num_gpu_workers': 2 * len(chosen),
+            'num_cpu_workers': min(16, threads), 'gpu_workers_per_gpu': 2,
             'shard_size': min(2048, max(256, 8 * batch_size)), 'notes': notes}
 
 

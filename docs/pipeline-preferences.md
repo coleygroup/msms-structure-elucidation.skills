@@ -26,6 +26,12 @@ On later runs, reuse the saved choice without asking again. Ask only for missing
 
 Follow [formula search](formula-search.md) when no formula was supplied. Recommend BUDDY's top three formulas and let the user choose that route or PubChem mass filtering. Save `formula_strategy` (`buddy_top3` or `pubchem_mass`), `mass_tolerance` and `formula_elements` with a dataset/analysis scope and matching input context. A shared default is not confirmation. Reuse an explicit request or saved choice; if BUDDY returns no formulas, ask before switching to mass filtering.
 
+## Agent work by analysis size
+
+Follow [agent analysis by batch size](agent-analysis-policy.md). `pipeline.evidence_review.enabled: auto` enables reviews for fewer than 10 requested unknowns and disables them at 10 or more; explicit user instructions and matching saved overrides take precedence. `true`/`false` are explicit overrides. Delegation `mode`, reviewer counts and assignment sizes apply only after reviews are enabled. Preserve the original batch count across chunks and task assignments.
+
+Large batches default to no agent proposals or FRIGID and do not need per-feature skip answers. An explicit generation request must still be fulfilled and scored. Record the effective policy with workflow registration; a user review override needs its source artifact, as described in the policy guide.
+
 ## Optional de novo route after evidence review
 
 Use `msms-evidence-review` for the assessment. Review delegation is an operational setting, separate from the user's scientific route choice. `pipeline.evidence_review.mode` accepts `auto` (delegate independent batch work when supported), `main` (direct review), or `delegate` (prefer delegation, with direct fallback). `max_reviewers` and `features_per_task` are positive integers, defaulting to two and one; actual concurrency is bounded by available slots and ready work while the main agent keeps monitoring. Save overrides in the ignored local config, for example:
@@ -39,7 +45,7 @@ msms-structure-elucidation preferences \
 
 Reuse these settings without repeated questions. They guide the coordinator's [continuous review queue](../.agents/skills/msms-evidence-review/references/review-queue.md): refill each available slot from ready initial assessments and required refreshes, keeping optional deeper follow-ups separate. The configured reviewer count limits active workers, not the number of queued features, and includes reviewers doing follow-ups. These settings do not start an LLM pool inside the Python batch worker or authorize proposals/model runs.
 
-After retrieval/scoring, the agent reviews every result. For weakly supported entries, ask the user whether to use agent proposals scored by ICEBERG/GLACIER (workflow step 4), FRIGID de novo followed by scoring (step 5), both, or skip. Wait for the selection before either optional route. One answer can cover an identified batch or a subset of entries. Reuse an earlier selection only if it explicitly covers the same analysis, inputs, affected entries and model context.
+After retrieval/scoring, the agent reviews every result when enabled by this policy. For fewer than 10 requested unknowns, or an explicit request for follow-up options, ask the user for weakly supported entries whether to use agent proposals scored by ICEBERG/GLACIER (workflow step 4), FRIGID de novo followed by scoring (step 5), both, or skip. Wait for the selection before either optional route. One answer can cover an identified batch or a subset of entries. Reuse an earlier selection only if it explicitly covers the same analysis, inputs, affected entries and model context.
 
 Save the selected answer as `denovo_route` with value `agent`, `frigid`, `both` or `skip`, using an analysis/entry scope and context identifying those inputs and model/weights. Keep the agent's recommended action distinct from the user-selected route in `evidence_review.json`. Do not create a project-wide de novo authorization from one analysis's answer. Selecting both requests both routes; selecting skip proceeds to reporting with the unresolved evidence visible.
 

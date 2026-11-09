@@ -34,7 +34,13 @@ def inspect_ms(path: Path, collision_unit: str) -> dict:
     current: str | None = None
     for line_number, raw in enumerate(path.read_text().splitlines(), 1):
         line = raw.strip()
-        if not line or line.startswith('#'):
+        if not line:
+            continue
+        if line.startswith('#'):
+            key, _, value = line[1:].partition(' ')
+            if key.lower() in ('compound', 'parentmass', 'ionization', 'instrumentation',
+                               'formula', 'stepped_collision_energies'):
+                metadata[key.lower()] = value
             continue
         if line.startswith('>'):
             key, _, value = line[1:].partition(' ')
@@ -58,6 +64,8 @@ def inspect_ms(path: Path, collision_unit: str) -> dict:
         raw_spectra[current].append([mz, intensity])
     if not raw_spectra or not any(raw_spectra.values()):
         raise ValueError(f'{path}: no MS/MS peaks')
+    if 'parentmass' not in metadata:
+        raise ValueError(f'{path}: missing parentmass header')
     parentmass = float(metadata['parentmass'])
     if not math.isfinite(parentmass) or parentmass <= 0:
         raise ValueError(f'{path}: invalid parentmass')

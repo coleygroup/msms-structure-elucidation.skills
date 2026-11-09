@@ -8,6 +8,8 @@ Use after ICEBERG atlas retrieval or direct candidate scoring with the confirmed
 
 In the elucidation workflow, run this skill only when the user selected FRIGID or both routes after the agent's evidence review, or directly requested FRIGID generation. Weak evidence or an unsuccessful agent-proposal round does not automatically select FRIGID. Honor a skip or agent-only choice, and reuse a saved `denovo_route` only within its matching analysis/entry context; see [pipeline preferences](../../../docs/pipeline-preferences.md).
 
+For 10 or more requested unknowns, FRIGID is off by default, including after low scores or no-candidate outcomes. An explicit FRIGID request overrides that default for its recorded scope; it does not automatically enable agent reviews. Preserve the parent batch count across subsets and follow [agent analysis by batch size](../../../docs/agent-analysis-policy.md). Below 10 unknowns, keep the existing review and user-choice workflow.
+
 ## Setup
 
 If no FRIGID checkout exists, clone [coleygroup/FRIGID](https://github.com/coleygroup/FRIGID) with its submodules. Read that checkout's `README.md` **Installation** section and follow its environment, submodule patch, and dependency instructions for the checked-out version. Reuse an existing checkout only after reading its README and verifying its environment. `bash .agents/skills/msms-denovo/scripts/setup_env.sh` is a separate venv helper; compare it with the upstream README before using it. The helper patches only a newly cloned FRIGID submodule and does not change an existing user checkout. Set `MSMS_DOWNLOAD_FRIGID_WEIGHTS=1` with the helper to download and verify the public [Zenodo checkpoint archive](https://zenodo.org/records/19685145), or provide local files. Pass the prepared checkout and interpreter as `FRIGID_DIR` and `FRIGID_PYTHON`. Licensed NIST assets remain local to their holder.
@@ -22,7 +24,7 @@ msms-structure-elucidation denovo --result results/sample/retrieval.json \
   --mist-ckpt /path/to/mist.ckpt --dlm-ckpt /path/to/dlm.ckpt
 ```
 
-This writes `denovo.json` and adds unscored FRIGID proposals to the report. With MCP connected, call `server_info` first and use `generate_structures_frigid`, then `score_candidates` with the confirmed model and weights. For GLACIER or fresh predictions throughout, rescore the whole candidate pool directly; CLI `review` may retain or reuse ICEBERG atlas scores. For the ICEBERG atlas route, CLI `review` can reuse suitable atlas matches and predict missing structures. For direct use of the component scripts without MCP:
+This writes `denovo.json` and adds unscored FRIGID proposals to the report. With MCP connected, call `server_info` first and use `generate_structures_frigid`, then `predict_and_score_candidates` with the confirmed model and weights. For GLACIER or fresh predictions throughout, rescore the whole candidate pool directly; CLI `review` may retain or reuse ICEBERG atlas scores. For the ICEBERG atlas route, CLI `review` can reuse suitable atlas matches and predict missing structures. For direct use of the component scripts without MCP:
 
 ```bash
 "${MS_PRED_PYTHON:-python}" .agents/skills/msms-subformulae/scripts/run.py \

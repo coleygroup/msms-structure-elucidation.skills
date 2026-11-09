@@ -22,7 +22,7 @@ def service_identity(config: dict) -> str:
     profile['config_directory'] = str(Path(config['_config_path']).parent) if config.get('_config_path') else None
     settings = config.get('mcp',{})
     profile['mcp'] = {key:settings.get(key) for key in
-        ('backend','coordinator_backend','worker_environment','slurm','task_slurm','kubernetes')}
+        ('backend','worker_environment','slurm','task_slurm','kubernetes')}
     return digest(profile)
 
 
@@ -52,7 +52,7 @@ def stage_defaults(gpu_slots: int) -> dict:
 
 
 def output_limit(settings: dict, gpu_slots: int = 1) -> int:
-    """Resolve the independent CPU output budget for this worker, not the whole fleet."""
+    """Resolve the independent CPU output budget for the selected backend."""
     setting = settings.get('feature_output_workers', 'auto')
     count = min(sum(limits(settings).values()), max(1, gpu_slots)) if setting == 'auto' else int(setting)
     if count < 1:

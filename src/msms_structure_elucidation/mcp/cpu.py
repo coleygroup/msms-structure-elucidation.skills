@@ -38,7 +38,7 @@ def plan_concurrency(cpu_budget: float, memory_budget_gb: float, cpus_per_job: f
 def workload(rows: list[dict], config: dict, coordinator) -> dict:
     """Distinguish useful CPU work from scheduler queues and resident prediction waiters."""
     from msms_structure_elucidation.mcp.admission import request_backlog
-    virtual = [row for row in rows if row.get('execution_backend') in ('feature-pipeline','feature-worker')]
+    virtual = [row for row in rows if row.get('execution_backend') == 'feature-pipeline']
     pending = request_backlog(virtual)
     logical = [row for row in rows if row.get('execution_backend') == 'cpu-worker']
     parents = [row for row in rows if row.get('kind', 'gpu') != 'gpu' and row not in virtual and row not in logical]
@@ -49,6 +49,7 @@ def workload(rows: list[dict], config: dict, coordinator) -> dict:
     resources = {**slurm, **{key: value for key, value in (slurm.get('cpu') or {}).items()
                              if value not in (None, '')}}
     model = config.get('models', {}).get('simulator', {})
+    from msms_structure_elucidation.config import simulator_profile
     from msms_structure_elucidation.mcp.cpu_pool import limits
     budgets = limits(settings) if settings.get('feature_pipeline', False) else {}
     return {'scope': 'Durable job states on this coordinator; running jobs are not CPU utilization samples',
@@ -76,5 +77,5 @@ def workload(rows: list[dict], config: dict, coordinator) -> dict:
             'new_slurm_cpu_job_resources': {key: resources.get(key) for key in ('cpus_per_task', 'mem')}
                 if coordinator.name == 'slurm' else None,
             'model_cpu_workers_per_prediction_process': {
-                'iceberg': model.get('num_cpu_workers', 1),
-                'glacier': model.get('glacier', {}).get('num_cpu_workers', 4)}}
+                'iceberg': simulator_profile(model, 'iceberg').get('num_cpu_workers', 1),
+                'glacier': simulator_profile(model, 'glacier').get('num_cpu_workers', 4)}}

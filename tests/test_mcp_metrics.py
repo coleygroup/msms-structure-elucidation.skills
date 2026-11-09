@@ -34,6 +34,33 @@ class MetricsTests(unittest.TestCase):
         with patch.dict('os.environ', {'NVIDIA_VISIBLE_DEVICES': 'GPU-allocated'}, clear=True):
             self.assertEqual(GpuMonitor(Path('/tmp'), '0').selector, 'GPU-allocated')
 
+    def test_clock_adjustment_does_not_shorten_measured_runner_duration(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict('os.environ', {}, clear=True), \
+                patch('msms_structure_elucidation.mcp.metrics.time') as clock:
+            clock.time.side_effect = [200., 190.]
+            clock.monotonic.side_effect = [100., 108.]
+            with GpuMonitor(Path(tmp), None):
+                pass
+            result = json.loads((Path(tmp) / 'gpu-metrics.json').read_text())
+            self.assertEqual(result['elapsed_seconds'], 8.)
+            self.assertEqual(result['elapsed_clock'], 'monotonic')
+            self.assertEqual((result['start'], result['end']), (200., 190.))
+
+    def test_wall_clock_regressions_are_visible_without_dropping_samples(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'samples.csv'
+            with path.open('w') as stream:
+                writer = csv.DictWriter(stream, fieldnames=FIELDS)
+                writer.writeheader()
+                for wall, monotonic, utilization in [(10, 100, 0), (9, 101, 100), (11, 102, 0)]:
+                    writer.writerow({'time': wall, 'monotonic_time': monotonic, 'index': 0,
+                        'uuid': 'gpu', 'name': 'card', 'utilization_pct': utilization,
+                        'memory_used_mib': 1, 'memory_total_mib': 2, 'foreign_pids': ''})
+            result = summarize(path, 10, 11, 2)
+            self.assertEqual(result['wall_clock_regressions'], 1)
+            self.assertEqual(result['devices']['gpu']['samples'], 3)
+            self.assertAlmostEqual(result['devices']['gpu']['mean_utilization_pct'], 100 / 3)
+
 
 if __name__ == '__main__':
     unittest.main()

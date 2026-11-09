@@ -9,6 +9,7 @@ import math
 import sys
 import threading
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
 
 from msms_structure_elucidation.pubchem import has_negatively_charged_carbon
@@ -488,12 +489,26 @@ def atlas_info(mgf: str, expected_energies: list[int], spectrum: str, formula: s
         'smiles': [row[0] for row in by_structure.values()]}
 
 
-def _check_glacier_features(checkpoint: str) -> None:
-    """Reject known incompatible atom feature widths before costly inference."""
+@lru_cache(maxsize=8)
+def _glacier_checkpoint_schema(checkpoint: str, identity: tuple) -> dict:
+    """Reuse only small schema metadata, never a cached model state or unverified file version."""
     import torch
-    from ms_pred.glacier.dataset import TreeProcessor
     raw = torch.load(checkpoint, map_location='cpu', weights_only=False)
     hparams = raw.get('hyper_parameters', {})
+    stat = Path(checkpoint).stat()
+    if (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns) != identity:
+        raise RuntimeError('GLACIER checkpoint changed while reading its feature schema')
+    return {key:hparams[key] for key in ('node_feats','root_encode','embed_elem_group',
+                'pe_embed_k','multi_hop_max_dist') if key in hparams}
+
+
+def _check_glacier_features(checkpoint: str) -> None:
+    """Reject incompatible features without reloading full weights for every unknown."""
+    from ms_pred.glacier.dataset import TreeProcessor
+    path = Path(checkpoint).resolve()
+    stat = path.stat()
+    hparams = _glacier_checkpoint_schema(str(path),
+        (stat.st_dev,stat.st_ino,stat.st_size,stat.st_mtime_ns,stat.st_ctime_ns))
     expected = hparams.get('node_feats')
     if expected is None:
         raise RuntimeError('GLACIER checkpoint has no node_feats metadata; compatibility cannot be verified')
@@ -544,7 +559,8 @@ def _run_model(smiles: list[str], energies: list, nce: bool, adduct: str, model:
         from ms_pred.iceberg.iceberg_elucidation import iceberg_prediction
         prediction = iceberg_prediction(candidate_smiles=smiles, collision_energies=energies,
             nce=nce, adduct=adduct, instrument=instrument, python_path=sys.executable, gen_ckpt=gen_checkpoint,
-            inten_ckpt=inten_checkpoint, cuda_devices=cuda_devices, num_gpu_workers=num_gpu_workers,
+            inten_ckpt=inten_checkpoint, cuda_devices=cuda_devices,
+            num_gpu_workers=num_gpu_workers * max(1, len(cuda_devices.split(',')) if cuda_devices else 1),
             force_recompute=force_recompute,
             num_cpu_workers=num_cpu_workers, batch_size=batch_size)
     save_dir = Path(prediction[0])

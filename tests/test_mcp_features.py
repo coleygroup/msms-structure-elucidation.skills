@@ -72,6 +72,17 @@ class FeatureTests(unittest.TestCase):
         self.store.set_launch(job, backend='feature-pipeline')
         return job
 
+    def test_ready_batch_ingestion_keeps_up_with_completed_cpu_lists(self):
+        for i in range(40):
+            job = self.feature(i)
+            self.ready(job,['C'])
+        self.backend.pump()
+        with self.backend.controller.connect() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM features').fetchone()[0],32)
+        self.backend.pump()
+        with self.backend.controller.connect() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM features').fetchone()[0],40)
+
     def ready(self, job, smiles, condition='same'):
         folder = self.store.path(job) / 'retrieval'
         folder.mkdir(exist_ok=True)
@@ -136,41 +147,9 @@ class FeatureTests(unittest.TestCase):
         with patch.object(self.backend.controller,'_status',side_effect=AssertionError('Ready preparation was reinspected')):
             self.backend.controller._reconcile_preparation([self.store.status(feature)|{'job_id':feature}])
 
-    def test_cleanup_only_queue_is_active_until_acknowledgements_finish(self):
-        feature=self.feature('last-result');self.store.set_status(feature,'done')
-        self.store.active()
-        self.assertFalse(self.store.has_active())
-        for name in ('worker-cleanup-pending','cleanup-pending'):
-            folder=self.store.root/name;folder.mkdir(exist_ok=True);marker=folder/feature;marker.touch()
-            self.assertTrue(self.store.has_active())
-            marker.unlink();self.assertFalse(self.store.has_active())
 
-    def test_observer_restarts_owner_to_drain_cleanup_without_model_work(self):
-        feature=self.feature('cleanup-owner');self.store.set_status(feature,'done');self.store.active()
-        pending=self.store.root/'worker-cleanup-pending';pending.mkdir();(pending/feature).touch()
-        observer=FeatureBackend(Core(self.store),self.store,{'mcp':{}},None)
-        with patch('msms_structure_elucidation.mcp.features.ensure') as ensure:
-            observer.pump()
-        ensure.assert_called_once()
 
-    def test_closed_worker_request_recovers_a_missing_cleanup_marker(self):
-        feature=self.feature('migrated-result')
-        self.store.set_launch(feature,backend='feature-worker',server='host',remote_job_id='remote')
-        self.store.set_status(feature,'done',remote_cleanup_pending=True)
-        self.store.active()
-        worker=self.store.root/'worker-cleanup-pending'/feature;worker.unlink(missing_ok=True)
-        native=self.store.root/'cleanup-pending'/feature;native.unlink(missing_ok=True)
-        self.store.status(feature)
-        self.assertTrue(worker.exists());self.assertFalse(native.exists())
-        self.assertTrue(self.store.has_active())
 
-    def test_native_cleanup_recovers_its_own_index(self):
-        feature=self.feature('native-cleanup')
-        self.store.set_launch(feature,backend='pool',server='host',remote_job_id='remote')
-        self.store.set_status(feature,'done',remote_cleanup_pending=True)
-        self.store.status(feature)
-        self.assertTrue((self.store.root/'cleanup-pending'/feature).exists())
-        self.assertFalse((self.store.root/'worker-cleanup-pending'/feature).exists())
 
     def test_completed_cpu_batch_reaches_gpu_during_feature_reconciliation(self):
         from msms_structure_elucidation.mcp import batches

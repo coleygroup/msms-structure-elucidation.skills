@@ -19,7 +19,7 @@ from pathlib import Path
 from msms_structure_elucidation import hostprobe
 from msms_structure_elucidation.pubchem import DEFAULT_ELEMENTS
 from msms_structure_elucidation.atlas import AtlasNoEntry, download_mgf
-from msms_structure_elucidation.config import asset, choice, settings
+from msms_structure_elucidation.config import asset, choice, settings, gpu_workers_per_gpu, simulator_profile
 from msms_structure_elucidation.report import write_report
 from msms_structure_elucidation.spectrum import inspect_ms, mass_tolerance
 
@@ -130,7 +130,7 @@ def worker(python: str, action: str, **kwargs):
 def _model_options(args, config: dict, default_model='iceberg') -> dict:
     model_cfg = config.get('models', {}).get('simulator', {})
     model = getattr(args, 'model', None) or model_cfg.get('model') or default_model
-    tuned = model_cfg.get('glacier', {}) if model == 'glacier' else model_cfg
+    tuned = simulator_profile(model_cfg, model)
     def path_option(cli_value, env_name, configured):
         if cli_value:
             return str(Path(cli_value).expanduser().resolve())
@@ -145,7 +145,9 @@ def _model_options(args, config: dict, default_model='iceberg') -> dict:
         'cuda_devices': _devices(choice(getattr(args, 'cuda_devices', None), 'MSMS_CUDA_DEVICES', model_cfg.get('cuda_devices'))),
         'batch_size': choice(getattr(args, 'model_batch_size', None), None, tuned.get('batch_size', 128 if model == 'glacier' else 1)),
         'num_cpu_workers': choice(getattr(args, 'model_cpu_workers', None), None, tuned.get('num_cpu_workers', 4 if model == 'glacier' else 1)),
-        'num_gpu_workers': choice(getattr(args, 'model_gpu_workers', None), None, tuned.get('num_gpu_workers', 1 if model == 'glacier' else 2))}
+        'num_gpu_workers': choice(getattr(args, 'model_gpu_workers', None), None,
+            gpu_workers_per_gpu(tuned, 1 if model == 'glacier' else 2,
+                                model_cfg.get('cuda_devices') if model == 'iceberg' else None))}
     from msms_structure_elucidation.prediction_cache import cache_root
     options['prediction_cache'] = str(cache_root(getattr(args, 'prediction_cache', None) or
                                                 asset(model_cfg.get('prediction_cache'), config))) \
@@ -339,7 +341,8 @@ def run(args):
     if direct_formulas and getattr(args, 'atlas_mgf', None):
         raise ValueError('GLACIER predicts PubChem candidates; --atlas-mgf is an ICEBERG input')
     top_k = getattr(args, 'top_k', None) or config.get('models', {}).get('retrieval', {}).get('top_k', 10)
-    shard_size = getattr(args, 'model_shard_size', None) or config.get('models', {}).get('simulator', {}).get('shard_size', 256)
+    shard_size = getattr(args, 'model_shard_size', None) or simulator_profile(
+        config.get('models', {}).get('simulator', {}), model_options['model']).get('shard_size', 256)
     if shard_size < 1 or top_k < 1:
         raise ValueError('--model-shard-size and --top-k must be positive')
     out = Path(args.output_dir).expanduser().resolve()
@@ -407,6 +410,10 @@ def run(args):
             result['formula_source'] = 'MSBuddy inferred'
         except Exception as exc:
             result['warnings'].append(f'Formula inference unavailable: {exc}')
+            if not getattr(args, 'pubchem_fallback', False):
+                result.update(status='error', formula_inference_error=str(exc))
+                _save(result, out, args.no_report)
+                raise RuntimeError(f'Formula inference failed: {exc} (result: {out / "retrieval.json"})') from exc
         if not formulas and getattr(args, 'pubchem_fallback', False) and not getattr(args, 'no_pubchem', False):
             formulas = pubchem_formulas(result, data, getattr(args, 'formula_elements', None) or
                                        config.get('pipeline', {}).get('formula_search', {}).get('elements', DEFAULT_ELEMENTS))
@@ -479,6 +486,12 @@ def run(args):
                 record['status'] = 'ranked' if simulated else 'no_model_predictions'
                 record['scored_structures'] = simulated_count
             else:
+                if getattr(args, 'prepare_only', False) and coverage['library_structures']:
+                    # Atlas spectra are already predicted; leave experimental ranking
+                    # to the independent CPU scoring queue, just like cache hits.
+                    record.update(status='prepared_atlas', scored_structures=0,
+                                  prediction_source='public ICEBERG atlas')
+                    continue
                 ranked = worker(python, 'rank', spectrum=path, mgf=mgf, formula=formula,
                     top_k=top_k, experimental_unit=args.collision_unit) if coverage['library_structures'] else {
                     'candidates': [], 'scored_structures': 0}
@@ -1050,7 +1063,7 @@ def main(argv=None):
     command.add_argument('--inten-checkpoint')
     command.add_argument('--model-batch-size', type=int)
     command.add_argument('--model-cpu-workers', type=int, help='ms-pred num_cpu_workers')
-    command.add_argument('--model-gpu-workers', type=int, help='ms-pred num_gpu_workers (ICEBERG model copies per job)')
+    command.add_argument('--gpu-workers-per-gpu', '--model-gpu-workers', dest='model_gpu_workers', type=int, help='parallel prediction workers per allocated GPU')
     command.add_argument('--model-shard-size', type=int)
     command.add_argument('--atlas-mgf', help='local formula MGF for offline use')
     command.add_argument('--atlas-cache-dir', help='shared atlas cache, useful in batch runs')
@@ -1074,7 +1087,7 @@ def main(argv=None):
     reviewer.add_argument('--cuda-devices')
     reviewer.add_argument('--model-batch-size', type=int)
     reviewer.add_argument('--model-cpu-workers', type=int, help='ms-pred num_cpu_workers')
-    reviewer.add_argument('--model-gpu-workers', type=int, help='ms-pred num_gpu_workers (ICEBERG model copies per job)')
+    reviewer.add_argument('--gpu-workers-per-gpu', '--model-gpu-workers', dest='model_gpu_workers', type=int, help='parallel prediction workers per allocated GPU')
     reviewer.add_argument('--model', choices=['glacier', 'iceberg'], default='glacier')
     reviewer.add_argument('--checkpoint', help='GLACIER checkpoint')
     reviewer.add_argument('--gen-checkpoint', help='ICEBERG generation checkpoint')
@@ -1120,7 +1133,7 @@ def main(argv=None):
     batcher.add_argument('--inten-checkpoint')
     batcher.add_argument('--model-batch-size', type=int)
     batcher.add_argument('--model-cpu-workers', type=int, help='ms-pred num_cpu_workers')
-    batcher.add_argument('--model-gpu-workers', type=int, help='ms-pred num_gpu_workers (ICEBERG model copies per job)')
+    batcher.add_argument('--gpu-workers-per-gpu', '--model-gpu-workers', dest='model_gpu_workers', type=int, help='parallel prediction workers per allocated GPU')
     batcher.add_argument('--model-shard-size', type=int)
     batcher.add_argument('--atlas-url')
     batcher.add_argument('--top-k', type=int)
@@ -1189,12 +1202,9 @@ def main(argv=None):
     installer.add_argument('--mcp-job-root', help='MCP job directory root on the model host, such as a project or '
                                                  'scratch file system; saved to configs/local.yaml')
     serve = sub.add_parser('mcp', help='serve the model tools over MCP stdio on this host')
-    serve.add_argument('--backend', choices=['local', 'slurm', 'kubernetes', 'pool'], help='job backend; default mcp.backend')
+    serve.add_argument('--backend', choices=['local', 'slurm', 'kubernetes'], help='job backend; default mcp.backend')
     serve.add_argument('--config', help='workflow config; default configs/default.yaml with configs/local.yaml')
     serve.add_argument('--job-root', help='job directory root; default mcp.job_root')
-    pool = sub.add_parser('setup-pool', help='probe configured prediction servers and save a private dispatch pool')
-    pool.add_argument('--servers', type=Path, required=True, help='private JSON mapping of server names to endpoint settings')
-    pool.add_argument('--no-probe', action='store_true', help='validate configuration without contacting endpoints')
     client = sub.add_parser('mcp-config', help='print or write the .mcp.json entry for the configured model host')
     client.add_argument('--name', default='msms-structure-elucidation', help='server name in .mcp.json')
     client.add_argument('--python', help='server interpreter for a local server (default: this interpreter)')
@@ -1224,10 +1234,6 @@ def main(argv=None):
             from msms_structure_elucidation.mcp.cpu import plan_concurrency
             print(json.dumps(plan_concurrency(args.cpu_budget, args.memory_budget_gb, args.cpus_per_job,
                                              args.memory_per_job_gb, args.max_jobs), indent=2))
-            return 0
-        if args.command == 'setup-pool':
-            from msms_structure_elucidation.hostsetup import setup_pool
-            print(json.dumps(setup_pool(args.servers, not args.no_probe), indent=2))
             return 0
         if args.command == 'workflow':
             from msms_structure_elucidation.workflow_guard import main as workflow_main

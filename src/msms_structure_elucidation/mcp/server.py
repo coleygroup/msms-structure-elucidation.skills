@@ -1,7 +1,7 @@
 """MCP server exposing ms-pred (ICEBERG, GLACIER), FRIGID, MIST and atlas predictions.
 
-It runs on a CPU coordinator, optionally reached over SSH. Model tools use local,
-Slurm or Kubernetes execution, or a pool of compatible prediction endpoints. They
+It runs on a CPU coordinator, optionally reached over SSH. Every model stage uses
+the same selected local, Slurm or Kubernetes execution backend. Tools
 wait up to `wait_seconds`, then return either the result or a job id for `get_job`.
 """
 from __future__ import annotations
@@ -10,12 +10,15 @@ import asyncio
 import argparse
 import functools
 import hashlib
+import math
 import os
+import re
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -24,10 +27,10 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
 from msms_structure_elucidation import pubchem
-from msms_structure_elucidation.config import settings
+from msms_structure_elucidation.config import settings, gpu_workers_per_gpu, simulator_profile
 from msms_structure_elucidation.mcp import tasks
 from msms_structure_elucidation.mcp.backends import make_backend
-from msms_structure_elucidation.mcp.jobs import ACTIVE, JobStore, read_json
+from msms_structure_elucidation.mcp.jobs import ACTIVE, FINISHED, JobStore, read_json
 from msms_structure_elucidation.spectrum import inspect_ms
 
 INSTRUCTIONS = (
@@ -38,9 +41,15 @@ INSTRUCTIONS = (
     'Model tools may return a job id instead of a result; poll it with get_job. Call server_info first to see '
     'which models this server has configured. Without a supplied formula, recommend BUDDY top three and '
     'ask once whether to use that route or PubChem mass filtering unless the user already chose. '
-    'Use infer_formulas for BUDDY, search_pubchem_formulas for selected formulas with GLACIER, and '
+    'For multiple unknowns, first use written code to save the input queue, then submit its features '
+    'with elucidate_spectra and the confirmed model/search route; monitor accepted IDs with get_jobs. CPU preparation, GPU prediction '
+    'and CPU ranking workers advance dependencies automatically; the agent monitors, reviews evidence '
+    'and fixes errors instead of dispatching stages for each unknown. For a single unknown, use '
+    'infer_formulas for BUDDY, search_pubchem_formulas for selected formulas with GLACIER, and '
     'search_pubchem_mass for the chosen mass-only route. Reuse compatible raw predictions across '
-    'unknowns, but score and review each experimental spectrum separately.')
+    'unknowns, but score and review each experimental spectrum separately. predict_spectra is forward prediction; '
+    'score_candidates evaluates complete cached predictions on CPU without inference. Use '
+    'predict_and_score_candidates to obtain missing predictions and rank an explicit comparison pool automatically.')
 
 server = MCPServer('msms-structure-elucidation', instructions=INSTRUCTIONS)
 _RUNTIME: dict = {}
@@ -119,12 +128,14 @@ def _response(job_id: str, detail: str = 'summary') -> dict:
     status = runtime['backend'].poll(job_id)
     request = store.request(job_id)
     out = {'job_id': job_id, 'task': request['task'], 'state': status['state'], 'job_dir': str(store.path(job_id))}
+    if request['params'].get('feature_id'):
+        out['feature_id'] = request['params']['feature_id']
     metrics = read_json(store.path(job_id) / 'gpu-metrics.json') or read_json(store.path(job_id) / 'collected/gpu-metrics.json')
     if metrics:
         out['gpu_metrics'] = metrics
     for key in ('devices', 'slurm_job_id', 'host', 'started', 'finished', 'phase', 'phase_seconds',
-                'prediction_job', 'prediction_jobs', 'preparation_job', 'scoring_job', 'output_jobs', 'worker_job', 'server', 'transport_error', 'remote_cleanup_error',
-                'remote_cleanup_pending', 'dispatch_errors', 'kubernetes_job', 'scheduler_reason', 'cancel_requested','worker_status'):
+                'prediction_job', 'prediction_jobs', 'preparation_job', 'scoring_job', 'output_jobs', 'worker_job',
+                'kubernetes_job', 'scheduler_reason', 'cancel_requested'):
         if status.get(key):
             out[key] = status[key]
     if status.get('admission_hold'):
@@ -132,8 +143,9 @@ def _response(job_id: str, detail: str = 'summary') -> dict:
     if status['state'] in ACTIVE and status.get('scheduler_state'):
         out['scheduler_state'] = status['scheduler_state']
     if status['state'] == 'done':
-        result = store.result(job_id)
-        out['result'] = result if detail == 'full' else tasks.summarize(request['task'], result, request['params'])
+        if detail != 'status':
+            result = store.result(job_id)
+            out['result'] = result if detail == 'full' else tasks.summarize(request['task'], result, request['params'])
         out['result_path'] = str(store.path(job_id) / 'result.json')
     elif status['state'] == 'failed':
         out['error'] = status.get('error')
@@ -158,8 +170,7 @@ async def _wait(job_id: str, wait_seconds: int, ctx: Context | None) -> None:
 
 def _model_identity(params: dict, config: dict) -> dict:
     """Fingerprint scientific inputs outside the MCP event loop."""
-    from msms_structure_elucidation.mcp.workers import request_contract
-    return request_contract(params,config)
+    return tasks.model_identity(params, config)
 
 
 async def _submit(task: str, params: dict, inputs: dict, wait_seconds: int | None, ctx: Context | None) -> dict:
@@ -191,11 +202,20 @@ async def server_info() -> dict:
     cpu_workload = workload(cpu_rows, config, getattr(backend, 'cpu', backend))
     models = {task: {'ready': not missing, 'missing': missing}
               for task in tasks.KINDS for missing in [tasks.missing_assets(task, config)]}
-    for task in ('predict_spectra', 'score_candidates', 'search_pubchem_mass', 'search_pubchem_formulas'):
+    for task in ('predict_spectra', 'predict_and_score_candidates', 'score_candidates', 'search_pubchem_mass', 'search_pubchem_formulas'):
         missing = tasks.missing_assets(task, config, model='glacier')
         models[f'{task}(glacier)'] = {'ready': not missing, 'missing': missing}
     return {**await asyncio.to_thread(backend.describe), 'job_root': str(runtime['store'].root),
             'cpu_workload': cpu_workload,
+            'gpu_controls': {
+                'scope': 'The selected execution backend.',
+                'node_devices': config.get('mcp', {}).get('gpu_devices'),
+                'workers_per_gpu': {model: gpu_workers_per_gpu(
+                    simulator_profile(config.get('models', {}).get('simulator', {}), model),
+                    1 if model == 'glacier' else 2,
+                    config.get('models', {}).get('simulator', {}).get('cuda_devices') if model == 'iceberg' else None)
+                    for model in ('iceberg', 'glacier')},
+                'allocation': 'The backend selects allowed GPU IDs and sets CUDA_VISIBLE_DEVICES per job.'},
             'readiness_scope': 'Configured assets only; validate the actual production route before bulk execution',
             'config': config.get('_local_config_path') or config['_config_path'], 'models': models,
             'collision_energy_rule': 'Inspect raw/mzML acquisition metadata first; reuse verified settings for matching inputs. Ask only if values, NCE/eV units or stepped mode remain unresolved or conflicting.'}
@@ -231,6 +251,10 @@ async def elucidate_spectra(
         seen = set()
         # Validate every input before publishing any job.
         for feature in features:
+            allowed = {'feature_id', 'spectrum_ms', 'spectrum_path', 'collision_unit',
+                       'formula', 'formulas', 'instrument', 'top_k', 'ppm', 'elements'}
+            if set(feature) - allowed:
+                raise ValueError('Unknown feature settings: ' + ', '.join(sorted(set(feature) - allowed)))
             key = str(feature.get('feature_id', ''))
             if not key or key in seen:
                 raise ValueError('Supply distinct, nonempty feature_id values')
@@ -241,19 +265,38 @@ async def elucidate_spectra(
             params = {k:feature[k] for k in ('formula','formulas','instrument','top_k','ppm','elements') if k in feature}
             params.update(feature_id=key, model=model, collision_unit=unit, _model_identity=identity)
             params.setdefault('top_k', 10)
-            if params['top_k'] < 1:
+            if not isinstance(params['top_k'], int) or isinstance(params['top_k'], bool) or params['top_k'] < 1:
                 raise ValueError('top_k must be positive')
+            if 'ppm' in params and (not isinstance(params['ppm'], (int, float)) or
+                    isinstance(params['ppm'], bool) or not math.isfinite(params['ppm']) or params['ppm'] <= 0):
+                raise ValueError(f'{key}: ppm must be positive and finite')
+            if params.get('formula') and params.get('formulas'):
+                raise ValueError(f'{key}: supply formula or formulas, not both')
+            formulas = params.get('formulas', [])
+            if not isinstance(formulas, list):
+                raise ValueError(f'{key}: formulas must be a list')
+            if 'formulas' in params and not formulas:
+                raise ValueError(f'{key}: formulas must not be empty')
+            for formula in formulas + ([params['formula']] if params.get('formula') else []):
+                if not isinstance(formula, str) or not re.fullmatch(r'(?:[A-Z][a-z]?\d*)+', formula):
+                    raise ValueError(f'{key}: invalid neutral formula')
+            if 'elements' in params and (not isinstance(params['elements'], str) or
+                    not re.fullmatch(r'(?:[A-Z][a-z]?)+', params['elements'])):
+                raise ValueError(f'{key}: invalid element filter')
             if search == 'mass' and (params.get('formula') or params.get('formulas')):
                 raise ValueError('Mass-only search must not supply formulas')
             inputs = _spectrum_inputs(params, feature.get('spectrum_ms'), feature.get('spectrum_path'), unit)
             pending.append(('search_pubchem_mass' if search == 'mass' else 'elucidate_feature', params, inputs))
         jobs = []
-        for task, params, inputs in pending:
-            job, reused = runtime['store'].create(task, params, inputs, 'pipeline', runtime['config'])
-            # Publish the whole batch before waking the backend so it can balance k lists.
-            if not runtime['store'].launch(job):
-                runtime['store'].set_launch(job, backend=getattr(runtime['backend'],'feature_launch_name','feature-pipeline'))
-            jobs.append({'feature_id': params['feature_id'], 'job_id': job, 'reused_earlier_job': reused})
+        from msms_structure_elucidation.mcp.features import QUEUE_LOCK
+        from msms_structure_elucidation.prediction_cache import file_lock
+        # An already-running owner must also wait until the complete batch is visible.
+        with file_lock(runtime['store'].root / QUEUE_LOCK):
+            for task, params, inputs in pending:
+                job, reused = runtime['store'].create(task, params, inputs, 'pipeline', runtime['config'])
+                if not runtime['store'].launch(job):
+                    runtime['store'].set_launch(job, backend=getattr(runtime['backend'],'feature_launch_name','feature-pipeline'))
+                jobs.append({'feature_id': params['feature_id'], 'job_id': job, 'reused_earlier_job': reused})
         runtime['backend'].pump()
         return jobs
 
@@ -302,12 +345,29 @@ async def score_candidates(
         instrument: Annotated[str | None, Field(description='Instrument; default from the spectrum or config')] = None,
         model: Model = 'iceberg', top_k: Annotated[int, Field(ge=1)] = 10,
         wait_seconds: Wait = None) -> dict:
-    """Simulate candidate SMILES and rank them by entropy similarity to an experimental spectrum."""
+    """CPU entropy scoring of all supplied candidates using cached spectra; missing predictions fail without inference."""
     _require('score_candidates', model=model)
     params = {'smiles': smiles, 'collision_unit': collision_unit, 'formula': formula, 'instrument': instrument,
               'model': model, 'top_k': top_k}
     inputs = _spectrum_inputs(params, spectrum_ms, spectrum_path, collision_unit)
     return await _submit('score_candidates', params, inputs, wait_seconds, ctx)
+
+
+@tool
+async def predict_and_score_candidates(
+        ctx: Context,
+        smiles: Annotated[list[str], Field(description='Complete candidate pool to predict and rank', min_length=1)],
+        collision_unit: Unit,
+        spectrum_ms: SpectrumText = None, spectrum_path: SpectrumPath = None,
+        formula: Annotated[str | None, Field(description='Target neutral formula; default from the spectrum')] = None,
+        instrument: str | None = None, model: Model = 'iceberg',
+        top_k: Annotated[int, Field(ge=1)] = 10, wait_seconds: Wait = None) -> dict:
+    """Automatically predict missing candidate spectra, then rank every supplied structure by entropy similarity."""
+    _require('predict_and_score_candidates', model=model)
+    params = {'smiles': smiles, 'collision_unit': collision_unit, 'formula': formula, 'instrument': instrument,
+              'model': model, 'top_k': top_k}
+    inputs = _spectrum_inputs(params, spectrum_ms, spectrum_path, collision_unit)
+    return await _submit('predict_and_score_candidates', params, inputs, wait_seconds, ctx)
 
 
 @tool
@@ -318,7 +378,9 @@ async def retrieve_atlas(
         instrument: Annotated[str | None, Field(description='Instrument; default from the spectrum or config')] = None,
         top_k: Annotated[int, Field(ge=1)] = 10, wait_seconds: Wait = None) -> dict:
     """Rank structures from the public ICEBERG PubChem atlas against an experimental spectrum."""
-    params = {'collision_unit': collision_unit, 'formula': formula, 'instrument': instrument, 'top_k': top_k}
+    _require('retrieve_atlas')
+    params = {'collision_unit': collision_unit, 'formula': formula, 'instrument': instrument,
+              'top_k': top_k, 'model': 'iceberg'}
     inputs = _spectrum_inputs(params, spectrum_ms, spectrum_path, collision_unit)
     return await _submit('retrieve_atlas', params, inputs, wait_seconds, ctx)
 
@@ -332,6 +394,7 @@ async def infer_formulas(
         ms2_ppm: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = None,
         wait_seconds: Wait = None) -> dict:
     """Infer up to three BUDDY/MSBuddy formulas without searching structures or predicting spectra."""
+    _require('infer_formulas')
     params = {'collision_unit':collision_unit, 'instrument':instrument, 'ms1_ppm':ms1_ppm, 'ms2_ppm':ms2_ppm}
     inputs = _spectrum_inputs(params, spectrum_ms, spectrum_path, collision_unit)
     return await _submit('infer_formulas', params, inputs, wait_seconds, ctx)
@@ -413,6 +476,17 @@ async def get_job(ctx: Context, job_id: str, wait_seconds: Annotated[int, Field(
     """State of a job, waiting up to wait_seconds; returns its result once done."""
     await _wait(job_id, wait_seconds, ctx)
     return await asyncio.to_thread(_response, job_id, detail)
+
+
+@tool
+async def get_jobs(job_ids: Annotated[list[str], Field(min_length=1)], include_results: bool = False) -> dict:
+    """Monitor a saved batch in one call, returning counts, stage waits, errors and terminal result paths."""
+    def snapshot() -> dict:
+        rows = [_response(job, 'summary' if include_results else 'status') for job in dict.fromkeys(job_ids)]
+        return {'jobs': rows, 'counts': dict(Counter(row['state'] for row in rows)),
+                'phases': dict(Counter(row.get('phase', row['state']) for row in rows)),
+                'terminal': all(row['state'] in FINISHED for row in rows)}
+    return await asyncio.to_thread(snapshot)
 
 
 @tool

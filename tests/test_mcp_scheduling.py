@@ -33,9 +33,8 @@ class BackendIsolationTests(unittest.TestCase):
                                           fields['cpu_workers']), (16,4,20))
                     backend.close()
 
-    def test_single_backend_does_not_import_fleet_or_kubernetes(self):
-        unavailable = {f'msms_structure_elucidation.mcp.{name}': None
-                       for name in ('fleet', 'kubernetes')}
+    def test_local_and_slurm_do_not_import_kubernetes(self):
+        unavailable = {'msms_structure_elucidation.mcp.kubernetes': None}
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, unavailable), \
                 patch.object(backends.hostprobe, 'gpus', return_value=[]):
             for name in ('local', 'slurm'):
@@ -45,9 +44,8 @@ class BackendIsolationTests(unittest.TestCase):
                 self.assertEqual(backend.name, name)
                 self.assertFalse(hasattr(backend, 'network'))
 
-    def test_local_feature_pipeline_needs_no_pool_adapter(self):
+    def test_local_feature_pipeline_needs_no_cluster_adapter(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {
-                'msms_structure_elucidation.mcp.fleet': None,
                 'msms_structure_elucidation.mcp.kubernetes': None}), \
                 patch.object(backends.hostprobe, 'gpus', return_value=[]):
             config = {'mcp': {'backend': 'local', 'feature_pipeline': True}}
@@ -58,7 +56,7 @@ class BackendIsolationTests(unittest.TestCase):
 
 class RequestWindowTests(unittest.TestCase):
     def test_completed_delivery_does_not_occupy_execution_capacity(self):
-        rows = [{'state':'done', 'remote_cleanup_pending':True} for _ in range(600)]
+        rows = [{'state':'done'} for _ in range(600)]
         rows += [{'state':'running', 'phase':'cpu_scoring'} for _ in range(300)]
         window = request_window(rows, 1024, 2048)
         self.assertEqual(window['execution_pending'], 0)
@@ -73,7 +71,7 @@ class RequestWindowTests(unittest.TestCase):
         self.assertEqual(window['hold'], 'delivery_backlog_limit')
 
     def test_scoring_waiters_and_output_work_have_their_own_budget(self):
-        rows = [{'state':'running','phase':'waiting_cpu','worker_status':{'scoring_job':'score-1'}}] * 600
+        rows = [{'state':'running','phase':'waiting_cpu','scoring_job':'score-1'}] * 600
         rows += [{'state':'running','phase':'waiting_output'}] * 40
         rows += [{'state':'running','phase':'waiting_cpu'}] * 100
         window = request_window(rows,1024,2048)
@@ -86,8 +84,8 @@ class RequestWindowTests(unittest.TestCase):
 
     def test_confirmation_and_verification_remain_execution_requirements(self):
         rows = [{'state':'done', 'awaiting_scheduler_confirmation':True},
-                {'state':'running', 'phase':'result_collection', 'worker_status':{'state':'done'}},
-                {'state':'running', 'phase':'result_collection', 'worker_status':None},
+                {'state':'done'},
+                {'state':'running', 'phase':'cpu_preparation'},
                 {'state':'failed'}, {'state':'done', 'published':True}]
         window = request_window(rows, 3, 8)
         self.assertEqual(window['execution_pending'], 2)

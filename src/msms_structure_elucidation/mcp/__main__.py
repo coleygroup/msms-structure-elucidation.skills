@@ -1,4 +1,4 @@
-"""Start MCP over stdio with local, Slurm, Kubernetes or pooled prediction endpoints."""
+"""Start MCP over stdio with one local, Slurm or Kubernetes backend."""
 from __future__ import annotations
 
 import argparse
@@ -24,7 +24,7 @@ def _pump_forever(backend) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog='msms-structure-elucidation mcp', description=__doc__)
-    parser.add_argument('--backend', choices=['local', 'slurm', 'kubernetes', 'pool'], help='job backend; default mcp.backend in the config')
+    parser.add_argument('--backend', choices=['local', 'slurm', 'kubernetes'], help='job backend; default mcp.backend in the config')
     parser.add_argument('--config', help='workflow config; default configs/default.yaml overlaid with configs/local.yaml')
     parser.add_argument('--job-root', help='job directory root; default mcp.job_root')
     args = parser.parse_args(argv)

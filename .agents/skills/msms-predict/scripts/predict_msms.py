@@ -30,7 +30,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--cuda-devices')
     parser.add_argument('--model-batch-size', type=int)
     parser.add_argument('--model-cpu-workers', type=int)
-    parser.add_argument('--model-gpu-workers', type=int)
+    parser.add_argument('--gpu-workers-per-gpu', '--model-gpu-workers', dest='model_gpu_workers', type=int,
+                        help='Parallel prediction workers per allocated GPU')
     parser.add_argument('--prediction-cache')
     parser.add_argument('--num-writers', type=int)
     parser.add_argument('--num-h5-chunks', type=int)
@@ -65,8 +66,6 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError('Set --instrument or models.simulator.instrument to the intended instrument')
     if options['batch_size'] < 1 or options['num_cpu_workers'] < 0 or options['num_gpu_workers'] < 1:
         raise ValueError('Batch size and GPU workers must be positive; CPU workers must be non-negative')
-    if args.model == 'glacier':
-        options['num_gpu_workers'] = 1
     python = cli.model_python(args.ms_pred_python or asset(simulator.get('python'), config))
     with tempfile.TemporaryDirectory(prefix='msms-predict-') as temporary:
         listing = Path(temporary) / 'smiles.json'

@@ -101,7 +101,7 @@ def trial(args) -> dict:
     fraction = max((peak[i] / totals[i] for i in peak), default=None)
     spectra = len(smiles) * len(ENERGIES)
     ok = ok and count == spectra and identities_match
-    result = {'batch_size': args.batch_size, 'gpu_workers': args.num_gpu_workers, 'model': args.model,
+    result = {'batch_size': args.batch_size, 'gpu_workers_per_gpu': args.num_gpu_workers, 'model': args.model,
             'ok': ok, 'seconds': round(seconds, 1), 'spectra': spectra, 'actual_spectra': count,
             'spectra_per_second': round(spectra / seconds, 2) if ok else None,
             'peak_memory_gb': {str(i): round(v, 2) for i, v in peak.items()},
@@ -121,7 +121,7 @@ if __name__ == '__main__':
     parser.add_argument('--feat-cache-size', type=int, default=256)
     parser.add_argument('--cuda-devices', default='')
     parser.add_argument('--batch-size', type=int, required=True)
-    parser.add_argument('--num-gpu-workers', type=int, default=1)
+    parser.add_argument('--gpu-workers-per-gpu', '--num-gpu-workers', dest='num_gpu_workers', type=int, default=1)
     parser.add_argument('--num-cpu-workers', type=int, default=1)
     parser.add_argument('--num-smiles', type=int, default=96)
     print('RESULT_JSON=' + json.dumps(trial(parser.parse_args())))

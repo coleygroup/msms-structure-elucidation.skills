@@ -437,8 +437,9 @@ class WorkflowGuardTests(unittest.TestCase):
         with patch.object(tasks, '_spectrum', return_value=spectrum), \
                 patch.object(tasks, '_ms_pred_python', return_value=sys.executable), \
                 patch.object(tasks, '_simulator_options', return_value={}), \
-                patch.object(tasks.cli, 'worker', return_value=[{'smiles': 'CCO'}]):
-            result = tasks.score_candidates(params, self.root, {}, None, io.StringIO())
+                patch('msms_structure_elucidation.worker.simulate', return_value=[{'smiles': 'CCO'}]), \
+                patch('msms_structure_elucidation.visualize.write_structure_cache'):
+            result = tasks.predict_and_score_candidates(params, self.root, {'_mcp_native_score': True}, None, io.StringIO())
         self.assertEqual(result['status'], 'ranked')
         self.assertEqual(list(result['spectra'].values()), [[[31.0184, 1.0]]])
         self.assertEqual(result['collision_unit'], 'NCE')

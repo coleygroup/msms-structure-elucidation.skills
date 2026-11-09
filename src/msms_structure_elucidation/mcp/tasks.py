@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -23,7 +24,8 @@ MIST_SCRIPT = REPO / '.agents/skills/msms-mist-fingerprint/scripts/run.py'
 SUBFORMULAE_SCRIPT = REPO / '.agents/skills/msms-subformulae/scripts/run.py'
 INLINE_SPECTRUM = 'spectrum.ms'
 # Pipeline tasks prepare and score on CPU; their internal inference jobs acquire GPUs separately.
-KINDS = {'predict_spectra': 'pipeline', 'score_candidates': 'pipeline', 'generate_structures_frigid': 'gpu',
+KINDS = {'predict_spectra': 'pipeline', 'predict_and_score_candidates': 'pipeline',
+         'score_candidates': 'cpu', 'generate_structures_frigid': 'gpu',
          'predict_fingerprint_mist': 'gpu', 'retrieve_atlas': 'pipeline', 'search_pubchem_mass': 'pipeline',
          'search_pubchem_formulas': 'pipeline', 'infer_formulas': 'cpu', 'model_inference': 'gpu',
          'elucidate_feature': 'pipeline', 'prepare_feature_list': 'cpu', 'score_prepared_feature': 'cpu',
@@ -44,6 +46,8 @@ def _interpreter(path: str | None, config: dict) -> str | None:
     """A configured interpreter path, kept unresolved so a venv's symlinked python stays in its venv."""
     if not path:
         return None
+    if not Path(path).is_absolute() and len(Path(path).parts)==1:
+        return shutil.which(path)
     interpreter = Path(path).expanduser()
     if not interpreter.is_absolute():
         interpreter = Path(config['_config_path']).parent / interpreter
@@ -52,21 +56,13 @@ def _interpreter(path: str | None, config: dict) -> str | None:
 
 def missing_assets(task: str, config: dict, model: str = 'iceberg', num_rounds: int = 0) -> list[str]:
     """Config keys this server still needs for a task; empty when the task can run."""
-    mcp = config.get('mcp',{})
-    if mcp.get('backend')=='pool' and mcp.get('feature_pipeline') and mcp.get('feature_placement','workers')=='workers':
-        from msms_structure_elucidation.mcp.workers import REMOTE_TASKS, request_contract
-        if task in REMOTE_TASKS:
-            selected = _section(config,'simulator').get('model','iceberg') if task=='infer_formulas' else model
-            eligible = [node for node in mcp.get('servers',{}).values() if node.get('enabled',True) and
-                        node.get('features') and selected in node.get('models',[])]
-            missing = [] if eligible else [f'mcp.servers: features-enabled {selected} worker']
-            identity = request_contract({'model':selected},config)
-            if not identity.get('weights') or not identity.get('source'):
-                missing.append(f'mcp.approved_model_identities.{selected} (or local approved model files)')
-            return missing
     sim, denovo = _section(config, 'simulator'), _section(config, 'denovo')
     missing = []
-    if task in ('predict_spectra', 'score_candidates', 'search_pubchem_mass', 'search_pubchem_formulas'):
+    if task in ('predict_spectra','predict_and_score_candidates','score_candidates','search_pubchem_mass',
+                'search_pubchem_formulas','elucidate_feature','infer_formulas','retrieve_atlas'):
+        if not _interpreter(sim.get('python') or os.environ.get('MS_PRED_PYTHON'), config):
+            missing.append('models.simulator.python')
+    if task in ('predict_spectra', 'predict_and_score_candidates', 'score_candidates', 'search_pubchem_mass', 'search_pubchem_formulas'):
         if not _file(sim.get('ms_pred_src'), config):
             missing.append('models.simulator.ms_pred_src')
         keys = ('glacier_ckpt',) if model == 'glacier' else ('gen_ckpt', 'inten_ckpt')
@@ -81,6 +77,24 @@ def missing_assets(task: str, config: dict, model: str = 'iceberg', num_rounds: 
                 if not (_file(denovo.get(key), config) or _file(sim.get(fallback), config)):
                     missing.append(f'models.denovo.{key}')
     return missing
+
+
+def model_identity(params: dict, config: dict) -> dict:
+    """Fingerprint the selected model and accessible assets for one execution backend."""
+    from msms_structure_elucidation.prediction_cache import file_fingerprint, source_fingerprint
+    model = params.get('model') or _section(config, 'simulator').get('model', 'iceberg')
+    options = _simulator_options(config, model, None)
+    keys = ('checkpoint',) if model == 'glacier' else ('gen_checkpoint', 'inten_checkpoint')
+    root = Path(config.get('mcp', {}).get('job_root', 'results/mcp_jobs')).expanduser().resolve() / 'fingerprints'
+    weights = {key: file_fingerprint(Path(options[key]), root) for key in keys
+               if options.get(key) and Path(options[key]).is_file()}
+    native = options.get('ms_pred_dir')
+    return {'model': model, 'config': config.get('_config_digest'), 'weights': weights,
+            'source': source_fingerprint(Path(native) / 'src/ms_pred')
+                if native and (Path(native) / 'src/ms_pred').is_dir() else None,
+            'adapter': source_fingerprint(Path(__file__).parents[1]), 'sparse_k': options.get('sparse_k', 100),
+            'stepped_aggregation': params.get('stepped_aggregation') or config.get('pipeline', {}).get(
+                'stepped_aggregation', 'sum_then_base_peak_normalize')}
 
 
 def _ms_pred_python(config: dict) -> str:
@@ -107,14 +121,9 @@ def _scientific_call(command: list[str], config: dict, log, preparation: bool = 
 
 
 def _simulator_options(config: dict, model: str, devices: str | None) -> dict:
-    """The CLI's model options, with the GPUs this job was given instead of the tuned device list."""
+    """Keep per-GPU concurrency independent of the scheduler's allocated devices."""
     options = cli._model_options(argparse.Namespace(model=model), config)
-    tuned = cli._devices(_section(config, 'simulator').get('cuda_devices'))
-    per_gpu = max(1, int(options['num_gpu_workers']) // max(1, len(tuned.split(',')) if tuned else 1))
     options['cuda_devices'] = devices
-    options['num_gpu_workers'] = per_gpu * len(devices.split(',')) if devices and model != 'glacier' else 1
-    if not devices and model != 'glacier' and os.environ.get('MSMS_PIPELINE_JOB'):
-        options['num_gpu_workers'] = per_gpu
     return options
 
 
@@ -150,8 +159,28 @@ def predict_spectra(params: dict, job_dir: Path, config: dict, devices: str | No
 
 
 def score_candidates(params: dict, job_dir: Path, config: dict, devices: str | None, log) -> dict:
+    """Evaluate entropy similarity using complete cached predictions; never run inference."""
+    if not config.get('_mcp_native_score'):
+        return _scientific_call([_ms_pred_python(config), '-m', 'msms_structure_elucidation.mcp.scoring',
+                                '--job', str(job_dir), '--cache-only'], config, log)
+    if not _simulator_options(config, params['model'], None)['prediction_cache']:
+        raise ValueError('score_candidates requires cached predictions; use predict_and_score_candidates to create them')
+    previous = os.environ.get('MSMS_PREDICTION_CACHE_ONLY')
+    os.environ['MSMS_PREDICTION_CACHE_ONLY'] = '1'
+    try:
+        result = predict_and_score_candidates(params, job_dir, config, None, log)
+    finally:
+        if previous is None:
+            os.environ.pop('MSMS_PREDICTION_CACHE_ONLY', None)
+        else:
+            os.environ['MSMS_PREDICTION_CACHE_ONLY'] = previous
+    return {**result, 'scoring_only': True}
+
+
+def predict_and_score_candidates(params: dict, job_dir: Path, config: dict, devices: str | None, log) -> dict:
+    """Prepare supplied candidates, predict missing spectra and rank against the unknown."""
     native_score = config.get('_mcp_native_score',False)
-    if config.get('mcp',{}).get('feature_worker') and not native_score:
+    if not native_score:
         return _scientific_call([_ms_pred_python(config),'-m','msms_structure_elucidation.mcp.scoring',
                                 '--job',str(job_dir)],config,log)
     path = _spectrum(params, job_dir)
@@ -188,7 +217,8 @@ def score_candidates(params: dict, job_dir: Path, config: dict, devices: str | N
             experimental_unit=params['collision_unit'], output_dir=job_dir, instrument=_instrument(params, data['metadata'], config),
             top_k=params['top_k'], limit_images=True, **_simulator_options(config, params['model'], devices))
     result = {**observed, 'status': 'ranked' if candidates else 'no_candidates',
-              'formula': formula, 'candidates': candidates, 'rejected': rejected}
+              'formula': formula, 'candidates': candidates, 'rejected': rejected,
+              'scored_structures': len(candidates)}
     if native_score:
         from msms_structure_elucidation.visualize import write_structure_cache
         write_structure_cache(result,job_dir/'viewer_structures.json')
@@ -196,56 +226,42 @@ def score_candidates(params: dict, job_dir: Path, config: dict, devices: str | N
 
 
 def retrieve_atlas(params: dict, job_dir: Path, config: dict, devices: str | None, log) -> dict:
-    from msms_structure_elucidation.mcp.pipeline import group_size
-    out = job_dir / 'retrieval'
-    command = [sys.executable, '-m', 'msms_structure_elucidation.cli', 'run', '--input', str(_spectrum(params, job_dir)),
-               '--collision-unit', params['collision_unit'], '--output-dir', str(out), '--no-report',
-               '--ms-pred-python', _ms_pred_python(config), '--cuda-devices', devices or '']
-    command += ['--model-shard-size', str(group_size(config, 'iceberg'))]
-    for key in ('formula', 'top_k', 'instrument'):
-        if params.get(key):
-            command += ['--' + key.replace('_', '-'), str(params[key])]
-    done = subprocess.run(command, cwd=REPO, stdout=log, stderr=subprocess.STDOUT)
-    result_path = out / 'retrieval.json'
-    if not result_path.is_file():
-        raise RuntimeError(f'Atlas retrieval exited with {done.returncode} and wrote no retrieval.json; see log.txt')
-    return json.loads(result_path.read_text())
+    """Use the shared workflow service with an explicit ICEBERG model and saved configuration."""
+    return _candidate_search(params, job_dir, config, devices, 'iceberg', False, True)
 
 
 def search_pubchem_mass(params: dict, job_dir: Path, config: dict, devices: str | None, log) -> dict:
     """Run mass or explicitly selected formula candidates using this job's allocated devices."""
+    return _candidate_search(params, job_dir, config, devices, params['model'], not bool(params.get('formulas')), False)
+
+
+def _candidate_search(params: dict, job_dir: Path, config: dict, devices: str | None,
+                      model: str, mass_only: bool, no_report: bool) -> dict:
+    """Call the workflow function directly; scientific subprocesses retain their own interpreters."""
+    from msms_structure_elucidation.mcp.jobs import write_json
+    from msms_structure_elucidation.mcp.pipeline import group_size
     path = _spectrum(params, job_dir)
     metadata = inspect_ms(path, params['collision_unit'])['metadata']
     out = job_dir / 'retrieval'
-    command = [sys.executable, '-m', 'msms_structure_elucidation.cli', 'run',
-               '--input', str(path), '--collision-unit', params['collision_unit'], '--output-dir', str(out),
-               '--ms-pred-python', _ms_pred_python(config), '--ms1-ppm', str(params.get('ppm', 5)),
-               '--formula-elements', params.get('elements', DEFAULT_ELEMENTS), '--top-k', str(params['top_k']),
-               '--instrument', _instrument(params, metadata, config)]
+    config_path = job_dir / 'config.json'
+    if not config_path.is_file():
+        write_json(config_path, config)
+    listing = None
     if params.get('formulas'):
         listing = job_dir / 'formulas.txt'
         listing.write_text('\n'.join(params['formulas'])+'\n')
-        command += ['--formulas-file', str(listing)]
-    else:
-        command.append('--mass-only')
-    names = {'batch_size': 'model-batch-size', 'num_cpu_workers': 'model-cpu-workers',
-             'num_gpu_workers': 'model-gpu-workers'}
-    options = _simulator_options(config, params['model'], devices)
-    for key, value in options.items():
-        if value is not None:
-            command += ['--' + names.get(key, key.replace('_', '-')), str(value)]
-    if options['prediction_cache'] is None:
-        command.append('--no-prediction-cache')
-    # An empty device list explicitly selects CPU even when the host config names GPUs.
-    if devices is None:
-        command += ['--cuda-devices', '']
-    from msms_structure_elucidation.mcp.pipeline import group_size
-    shard_size = params.get('shard_size') or group_size(config, params['model'])
-    command += ['--model-shard-size', str(shard_size)]
-    done = subprocess.run(command, cwd=REPO, stdout=log, stderr=subprocess.STDOUT)
+    args = argparse.Namespace(input=str(path), collision_unit=params['collision_unit'], output_dir=str(out),
+        config=str(config_path), model=model, mass_only=mass_only, formula=params.get('formula'),
+        formulas_file=str(listing) if listing else None, ms_pred_python=_ms_pred_python(config),
+        ms1_ppm=params.get('ppm'), ms2_ppm=params.get('ms2_ppm'),
+        formula_elements=params.get('elements', DEFAULT_ELEMENTS), top_k=params.get('top_k', 10),
+        instrument=_instrument(params, metadata, config), cuda_devices=devices or '',
+        model_shard_size=params.get('shard_size') or group_size(config, model),
+        no_report=no_report, atlas_mgf=None, no_pubchem=False, pubchem_fallback=False)
+    code = cli.run(args)
     result_path = out / 'retrieval.json'
-    if done.returncode or not result_path.is_file():
-        raise RuntimeError(f'PubChem mass search exited with {done.returncode}; see {result_path} and log.txt')
+    if code or not result_path.is_file():
+        raise RuntimeError(f'Candidate search failed ({code}); see {result_path} and log.txt')
     return {**json.loads(result_path.read_text()), 'retrieval_path': str(result_path),
             'report_path': str(out / 'report.html')}
 
@@ -321,6 +337,7 @@ def predict_fingerprint_mist(params: dict, job_dir: Path, config: dict, devices:
 
 
 RUNNERS = {'predict_spectra': predict_spectra, 'score_candidates': score_candidates,
+           'predict_and_score_candidates': predict_and_score_candidates,
            'retrieve_atlas': retrieve_atlas, 'generate_structures_frigid': generate_structures_frigid,
            'predict_fingerprint_mist': predict_fingerprint_mist, 'search_pubchem_mass': search_pubchem_mass,
            'infer_formulas': infer_formulas, 'search_pubchem_formulas': search_pubchem_mass}
@@ -368,8 +385,10 @@ def summarize(task: str, result: dict, params: dict) -> dict:
                          if prediction.get('annotated_peaks') else ['mz', 'intensity'],
                          'spectra': {ce: _top_peaks(values, limit) for ce, values in peaks.items()}})
         return {'model': result['model'], 'collision_unit': params['collision_unit'], 'predictions': rows}
-    if task == 'score_candidates':
-        return {'formula': result['formula'], 'candidates': [_candidate(row) for row in result['candidates']],
+    if task in ('score_candidates', 'predict_and_score_candidates'):
+        return {'status': result.get('status'), 'formula': result['formula'],
+                'scored_structures': len(result['candidates']), 'scoring_only': task == 'score_candidates',
+                'candidates': [_candidate(row) for row in result['candidates'][:params.get('top_k', 10)]],
                 'rejected': result['rejected']}
     if task in ('retrieve_atlas', 'search_pubchem_mass', 'search_pubchem_formulas', 'elucidate_feature', 'score_prepared_feature'):
         evidence = dict(result.get('review_evidence') or {})

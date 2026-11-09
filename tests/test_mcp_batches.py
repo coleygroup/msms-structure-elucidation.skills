@@ -24,7 +24,7 @@ class BatchTests(unittest.TestCase):
         self.fixture.config['mcp'].update(prediction_group_spectra=131072,prediction_group_min_spectra=100001,
             max_group_candidates=131072,prediction_coalesce_seconds=60,prediction_coalesce_max_seconds=300)
 
-    def ready(self, name, smiles, energies):
+    def ready(self, name, smiles, energies, ingest=True):
         job = self.fixture.feature(name)
         self.fixture.ready(job,smiles,name)
         folder = self.store.path(job)/'retrieval'
@@ -39,8 +39,9 @@ class BatchTests(unittest.TestCase):
         payload['entries'] = [[smi,'old_label',energy,'[M+H]+','Orbitrap',smi,None]
                               for smi in smiles for energy in energies]
         write_json(folder/'native.json',payload)
-        with self.controller.connect() as db:
-            self.controller._ingest(db,job)
+        if ingest:
+            with self.controller.connect() as db:
+                self.controller._ingest(db,job)
         return job
 
     def groups(self):
@@ -109,6 +110,15 @@ class BatchTests(unittest.TestCase):
             group, = self.groups()
         self.assertEqual(batches.read_plan(self.store.request(group)['params']['batch_plan'])['reason'],'compatible_remainder')
 
+    def test_ready_files_wait_for_ingestion_before_flushing_the_remainder(self):
+        self.ready('first',['C'],[10])
+        last = self.ready('last',['CC'],[20],ingest=False)
+        self.assertEqual(self.groups(),[])
+        with self.controller.connect() as db:
+            self.controller._ingest(db,last)
+        group, = self.groups()
+        self.assertEqual(self.store.request(group)['params']['expected_spectra'],2)
+
     def test_changed_weights_never_share_a_batch(self):
         self.ready('a',['C'],[10])
         b = self.ready('b',['CC'],[20])
@@ -118,6 +128,17 @@ class BatchTests(unittest.TestCase):
             payload['raw_cache_identity'] = {'weights':'different'}
             db.execute('UPDATE conditions SET payload=? WHERE id=?',(json.dumps(payload),'b'));db.commit()
         self.assertEqual(len(self.groups()),2)
+
+    def test_full_lookahead_does_not_rescan_pending_candidates(self):
+        self.ready('first',['C'],[10])
+        self.groups()
+        self.ready('next',['CC'],[20])
+        with self.controller.connect() as db, patch(
+                'msms_structure_elucidation.mcp.raw_outputs.missing_groups',
+                side_effect=AssertionError('Full lookahead must not scan the prediction cache')):
+            batches.plan(self.controller,db,limit=1,budget=2)
+            pending = db.execute('SELECT COUNT(*) FROM items WHERE job IS NULL').fetchone()[0]
+        self.assertEqual(pending,1)
 
     def test_iceberg_merges_requested_energies_and_assigns_distinct_labels(self):
         prepared = self.root/'iceberg.json'

@@ -4,7 +4,7 @@ Portable tools and skills for assigning candidate small-molecule structures from
 
 Before prediction, confirm the intended model and exact weights using [msms-setup](../.agents/skills/msms-setup/SKILL.md). Either ICEBERG's generator/intensity checkpoint pair or a GLACIER checkpoint is sufficient. For ICEBERG, prefer suitable atlas spectra: the public PubChem atlas was generated with ICEBERG 2.1 trained on NIST'23. When local weights differ, or matching weights have not been verified, tell the user that combining local and atlas predictions may affect ranking comparability, and identify each prediction's source and checkpoint. GLACIER predicts every candidate because no open GLACIER atlas is available. A request for fresh predictions throughout uses the selected local weights for the complete candidate pool.
 
-Follow [formula search](formula-search.md): without a supplied formula, recommend BUDDY’s top three and ask once whether to use them or PubChem mass filtering, reusing a matching saved choice. Use `run` or `batch` for formula-guided searches: ICEBERG prefers the atlas; GLACIER retrieves the PubChem candidates for each selected formula and predicts them. Add `--mass-only` for direct PubChem mass filtering with either model. For explicit candidate lists, use `score_candidates` with the selected `model` and target `formula`. The `review` command extends a result by retaining existing candidates and reusing suitable atlas matches; its `--model` selects the model for additional predictions. Use direct scoring when the complete ranking must come from one selected model and checkpoint.
+Follow [formula search](formula-search.md): without a supplied formula, recommend BUDDY’s top three and ask once whether to use them or PubChem mass filtering, reusing a matching saved choice. Use `run` or `batch` for formula-guided searches: ICEBERG prefers the atlas; GLACIER retrieves the PubChem candidates for each selected formula and predicts them. Add `--mass-only` for direct PubChem mass filtering with either model. For explicit candidate lists, use `predict_and_score_candidates` with the selected `model` and target `formula`. The `review` command extends a result by retaining existing candidates and reusing suitable atlas matches; its `--model` selects the model for additional predictions. Use direct scoring when the complete ranking must come from one selected model and checkpoint.
 
 ## Manual CLI setup
 
@@ -82,20 +82,22 @@ Batch size, CPU workers, HDF5 writer/chunk counts and feature-cache budget can b
 | Tool | What it does |
 |---|---|
 | `server_info` | Reports the backend, host, GPUs, and which models are configured |
+| `elucidate_spectra` | Accepts a saved batch of unknowns; written CPU preparation, GPU prediction and CPU ranking workers advance its stages independently |
 | `predict_spectra` | Forward prediction (SMILES → spectra and fragments) with ICEBERG or GLACIER |
-| `score_candidates` | Ranks candidate SMILES against a spectrum |
+| `predict_and_score_candidates` | Automatically predicts missing candidate spectra and evaluates entropy similarity against the unknown |
+| `score_candidates` | CPU-only entropy evaluation of complete cached candidate predictions; never starts inference |
 | `retrieve_atlas` | Public atlas retrieval |
 | `infer_formulas` | BUDDY/MSBuddy top three formulas, without candidate search or spectral prediction |
 | `search_pubchem_formulas` | Selected formula hypotheses: GLACIER predicts their PubChem candidate pools; ICEBERG prefers the atlas |
 | `search_pubchem_mass` | Search by ppm mass, skip formula prediction and the atlas, predict every candidate, and rank across formulas |
 | `generate_structures_frigid` | FRIGID de novo generation |
 | `predict_fingerprint_mist` | MIST spectrum → fingerprint |
-| `get_job`, `cancel_job`, `list_jobs` | Follow or stop submitted jobs |
+| `get_job`, `get_jobs`, `cancel_job`, `list_jobs` | Follow individual jobs, monitor a saved batch with counts/stages/result paths, or stop work |
 | `pubchem_isomers`, `pubchem_compound` | PubChem lookups |
 
 **Inputs and outputs.** Spectra go in as `.ms` text, or as a path on the server host. Every model tool requires `collision_unit` (`NCE` or `eV`).
 
-**Where the server runs.** It needs only `mcp` and this package, for example a `.cache/mcp-venv` made with `pip install -e .[mcp]`. It can run on the model host or dispatch complete requests to configured workers. A pool coordinator needs setup-verified model identities; workers hold their scientific interpreters, models, PubChem index and caches. Preparation, prediction and output/scoring stay on the selected SSH machine or cluster shared storage. Final results and viewer renderings return to the coordinator. Locally configured ms-pred and FRIGID interpreters remain separate from the server environment.
+**Where the server runs.** Install `mcp` and this package in a light server environment. Set one `mcp.backend`: `local`, `slurm` or `kubernetes`. Configure scientific interpreters, model assets, the PubChem index and shared prediction cache on that host or cluster. For Slurm/Kubernetes, the coordinator and CPU/GPU nodes must see the same persistent job-root paths. Scientific scoring workers prepare viewer structures so the client can review results without model dependencies.
 
 **How jobs run.**
 - Each model call becomes a job directory under `mcp.job_root`, holding the request, status, result and logs.
@@ -110,15 +112,18 @@ Batch size, CPU workers, HDF5 writer/chunk counts and feature-cache budget can b
 | Same machine | `local` | On that machine |
 | SSH to a GPU host | `local` | On the remote GPU host |
 | SSH to a Slurm login node | `slurm` | On allocated compute nodes |
-| Coordinator with several endpoints | `pool` | Across configured local, SSH, Slurm or Kubernetes endpoints |
 | Coordinator with a shared Kubernetes workspace | `kubernetes` | In bounded GPU Jobs |
 
 - `local`: runs preparation and scoring in independent CPU slots. Missing predictions wait for an idle GPU on the server host with at least `gpu_min_free_fraction` of its memory free; the GPU is released before experimental scoring. Complete prediction-cache hits need no GPU allocation.
 - `slurm`: submits CPU orchestrators and missing-prediction GPU stages separately with `sbatch`, using only the options set under `mcp.slurm`. Those options are `partition`, `account`, `qos`, `gpus`, `cpus_per_task`, `mem`, `time`, `requeue`, `extra_args`, `setup` shell lines, and `cpu` resources for CPU-only tasks.
 
-Use [prediction server pools](prediction-servers.md) for multiple hosts, Kubernetes configuration, availability observations, grouping, verified result collection and cleanup. SSH remains the transport to individual GPU or Slurm endpoints; `pool` selects among them.
+Use [execution backend setup](execution-backends.md) for local, SSH, Slurm or Kubernetes configuration, shared storage and final delivery.
+
+`hostsetup.client_entry` generates client-to-server SSH stdio with noninteractive authentication, connection timeouts and keepalives. Run the MCP server on the selected model host or cluster coordinator. Reconnecting reads its durable requests and results. Copy final reports from a remote server through SSH; the server does not write directly into the client filesystem.
 
 See [MCP execution stages and resource settings](mcp-execution.md) for CPU limits, bounded preparation, prediction group size, shared-node paths, stage monitoring and utilization measurement.
+
+For multiple unknowns, follow [batch queue execution](mcp-execution.md#batch-queue-execution): first generate and save the complete input queue with the entrypoint skill's `scripts/prepare_queue.py` (or existing equivalent code), then submit its `submission` arguments to `elucidate_spectra`. Workers advance the formula/PubChem/atlas, missing GPU prediction and per-unknown ranking stages; the agent monitors, reviews evidence and repairs errors. The CLI `batch` examples describe the legacy whole-feature process pool. It does not provide separate preparation/GPU/ranking queues; use the staged backend or write a runner with those queues for batch elucidation.
 
 **Setup.** `setup` writes `configs/local.yaml` and `mcp-config` writes the client entry; see the [msms-setup skill](../.agents/skills/msms-setup/SKILL.md).
 
@@ -182,6 +187,8 @@ The converter includes MS2 entries only. `SOURCE_SCAN` or `SCANS` can point to t
 Feature finders export every feature as [M+H]+ by default, so the converter also derives each feature's ion from the features co-eluting with it (within `--ion-rt-window` seconds, default 3). It uses every feature in the MGF, including those outside `--feature-ids`. Co-eluting features whose neutral masses agree under different adducts ([M+H]+, [M+Na]+, [M+NH4]+, [M+K]+, [M+2Na-H]+, [M+H+HCOONa]+, [M+H-H2O]+; negative-mode counterparts) share one molecule, and each is written with its own `>ionization`. A feature whose neutral mass is the sum of two co-eluting molecules, at least one confirmed by its own adduct partner, is a `multimer` ([2M+H]+ or [M1+M2+H]+). A lighter feature without adduct partners whose m/z is a peak in the MS2 of a heavier co-eluting molecule, at a plausible neutral loss (at least 14 Da, organic mass defect), is an `in_source_fragment`. The partner check keeps a precursor's two complementary fragments from passing as dimer monomers. Multimers, in-source fragments and adducts the models do not support get that manifest status with the related features instead of being converted. Pass `--elucidate-all-ions` to convert them anyway, or `--no-ion-identity` to keep the MGF's own or the default adduct. A non-default adduct stated in the MGF (`ADDUCT`/`ION`) takes precedence. MSBuddy receives the adduct. Atlas coverage depends on the requested adduct. If a downloaded MGF contains a different adduct, `run` uses its structure list and predicts every structure with local ICEBERG for the experimental adduct (`reason: atlas_lacks_adduct`). Missing or inconsistent values produce `needs_energy` in the manifest; use `--energy` only after confirming the value. Bruker Q-TOF collision settings are usually absolute eV, set per precursor m/z; check the actual MS2 scan in raw mzXML and confirm the unit with the provider. Batch shares an atlas cache and resumes completed features. It processes several features at once in worker processes when CPU and RAM permit, so atlas lookups run in parallel and the GPU stays busy while other features run formula, atlas and scoring steps. `max_workers: auto`, the default, uses up to 8 workers, sized from CPU threads and RAM at about 1.5 GB per worker, and `setup` saves the value. Model jobs are limited to one at a time by default, and a new feature starts only while free RAM stays above `--min-free-memory-gb`. Override with `--max-workers`, `--max-model-jobs` and `--min-free-memory-gb`. Install `.[batch]` for `psutil`. As its final step, batch writes `review_report.html`, one self-contained review page (the `visualize --export` page) for every finished feature, and prints the command that serves the interactive viewer; `--serve` starts that viewer right away and `--no-review-page` skips the page. See [the scientific workflow](../.agents/workflows/msms-elucidation.md) for the full route. The clinical demo uses three unknowns from `ms-pred/data/exp_specs/clinical/`: `csf_unknown.ms`, `plasma_unknown_198.ms`, and `plasma_unknown_583.ms`. See the [demo guide](../demo/README.md) for the spectra and interactive viewer.
 
 ## Job monitoring and incremental review
+
+Apply [agent analysis by batch size](agent-analysis-policy.md) to the original requested unknown set. Below 10 unknowns, keep the current review workflow. At 10 or more, run automated prediction/ranking/reporting without agent reviews, agent proposals or FRIGID by default. Explicit scoped user selections override that policy; the following review instructions apply only when enabled.
 
 Follow [job monitoring and early review](job-monitoring.md): keep supervising queued/running jobs after launch, inspect live progress and failures, and review stable per-feature results while the rest of the batch continues. Do not wait for the consolidated report to begin the workflow's agent review. Save per-feature `evidence_review.json` files with source identity and coverage state, mark partial results as provisional, and refresh them when outputs change. Progress viewers are labelled partial; a complete batch requires verified final outputs and full feature accounting.
 

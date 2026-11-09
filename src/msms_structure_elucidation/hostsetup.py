@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime
+import copy
 import json
 import math
 import os
@@ -14,7 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from msms_structure_elucidation import hostprobe
-from msms_structure_elucidation.config import LOCAL_CONFIG, overlay, read_yaml
+from msms_structure_elucidation.config import LOCAL_CONFIG, overlay, read_yaml, gpu_workers_per_gpu, normalize_model_profiles
 
 MEMORY_LIMIT = 0.8  # peak GPU memory fraction a tuned batch size may reach
 MAX_TRIALS = 6
@@ -67,7 +68,8 @@ def benchmark_trial(python: str, ms_pred_dir: str, gen: str | None, inten: str |
     def run(batch_size: int, molecules: int = num_smiles) -> dict:
         cmd = [python, str(script), '--model', model,
                '--cuda-devices', settings['cuda_devices'] or '', '--batch-size', str(batch_size),
-               '--num-gpu-workers', str(settings['num_gpu_workers']),
+               '--num-gpu-workers', str(gpu_workers_per_gpu(settings, 1 if model == 'glacier' else 2,
+                   settings.get('cuda_devices') if model == 'iceberg' else None)),
                '--num-cpu-workers', str(settings['num_cpu_workers']), '--num-smiles', str(molecules)]
         for flag, value in (('--gen-checkpoint', gen), ('--inten-checkpoint', inten),
                             ('--checkpoint', checkpoint), ('--smiles-json', smiles_json)):
@@ -115,6 +117,9 @@ def save_local(update: dict, path: Path | None = None) -> dict:
     """Merge update into configs/local.yaml, keeping keys the user set by hand."""
     path = path or LOCAL_CONFIG
     data = read_yaml(path) if path.is_file() else {}
+    normalize_model_profiles(data)
+    update = copy.deepcopy(update)
+    normalize_model_profiles(update)
     overlay(data, update)
     header = ('# Local host settings and saved pipeline answers; overrides configs/default.yaml.\n'
               '# Not committed. Rerun setup after hardware changes.\n')
@@ -124,10 +129,13 @@ def save_local(update: dict, path: Path | None = None) -> dict:
 
 def remote_command(args, body: str) -> list[str]:
     """ssh argv running a shell command on the remote host, after the optional environment prefix."""
+    if not args.remote or args.remote.startswith('-'):
+        raise ValueError('Supply an explicit SSH destination, not an SSH option')
     options = [part for option in args.ssh_option or [] for part in ('-o', option)]
     prefix = f'{args.remote_prefix} ' if args.remote_prefix else ''
     # BatchMode fails fast instead of waiting for a password prompt that an agent cannot answer.
-    return ['ssh', '-o', 'BatchMode=yes', *options, args.remote, prefix + body]
+    return ['ssh', '-o', 'BatchMode=yes', *options, '-o', 'ConnectTimeout=10',
+            '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3', args.remote, prefix + body]
 
 
 def remote_path(path: str) -> str:
@@ -219,8 +227,20 @@ def check_interpreters(paths: dict, run=subprocess.run) -> list[str]:
         python = paths.get(section, {}).get(key)
         if not python:
             continue
-        code = 'import importlib.util as u; print(",".join(m for m in %r if u.find_spec(m) is None))' % (modules,)
-        done = run([python, '-c', code], capture_output=True, text=True, timeout=300)
+        configured = paths.get(section, {})
+        if section == 'simulator':
+            selected = configured.get('model', 'iceberg')
+            modules = (*modules, f'ms_pred.{selected}.{selected}_elucidation')
+        code = ('import importlib\nproblems=[]\n'
+                'for name in %r:\n'
+                ' try: importlib.import_module(name)\n'
+                ' except Exception as exc: problems.append(name+": "+str(exc))\n'
+                'print(",".join(problems))\n') % (modules,)
+        env = {**os.environ, 'CUDA_VISIBLE_DEVICES': ''}
+        source = configured.get('ms_pred_src')
+        if source:
+            env['PYTHONPATH'] = str(Path(source).expanduser()/'src')+os.pathsep+env.get('PYTHONPATH','')
+        done = run([python, '-c', code], capture_output=True, text=True, timeout=300, env=env)
         missing = done.stdout.strip().splitlines()[-1] if done.returncode == 0 and done.stdout.strip() else ''
         if done.returncode:
             problems.append(f'models.{section}.{key} ({python}) does not run: {done.stderr.strip()[-300:]}')
@@ -371,14 +391,17 @@ def setup(args, model_options: dict, find_python, batch_defaults: dict | None = 
     host = hostprobe.probe()
     recommended = hostprobe.recommend(host)
     notes = recommended.pop('notes')
-    simulator = dict(recommended)
+    simulator = {'cuda_devices': recommended['cuda_devices']}
     model = model_options.get('model', 'iceberg')
     if model == 'glacier':
         # Tuning GLACIER must not replace a previously measured ICEBERG profile.
         simulator = {'cuda_devices': recommended['cuda_devices']}
         simulator['glacier'] = {key: model_options.get(key, default) for key, default in {
-            'batch_size': 128, 'num_cpu_workers': 4, 'num_gpu_workers': 1, 'num_writers': 2,
+            'batch_size': 128, 'num_cpu_workers': 4, 'num_writers': 2,
             'num_h5_chunks': 4, 'feat_cache_size': 256, 'sparse_k': 100}.items()}
+        simulator['glacier']['gpu_workers_per_gpu'] = model_options.get('num_gpu_workers', 1)
+    else:
+        simulator['iceberg'] = {key: value for key, value in recommended.items() if key != 'cuda_devices'}
     status, trials = 'heuristic', []
     required = ('checkpoint',) if model == 'glacier' else ('gen_checkpoint', 'inten_checkpoint')
     ready = model_options.get('ms_pred_dir') and all(model_options.get(k) and Path(model_options[k]).is_file()
@@ -390,13 +413,12 @@ def setup(args, model_options: dict, find_python, batch_defaults: dict | None = 
     elif not ready:
         notes.append(f'{model.upper()} checkpoints or ms-pred checkout not configured; rerun setup after adding them to benchmark')
     else:
-        tuned = simulator['glacier'] if model == 'glacier' else simulator
+        tuned = simulator[model]
         trial_settings = {**tuned, 'cuda_devices': simulator['cuda_devices']}
-        if model == 'glacier':
-            trial_settings['num_gpu_workers'] = 1
         run_trial = benchmark_trial(find_python(args.ms_pred_python), model_options['ms_pred_dir'],
                                     model_options.get('gen_checkpoint'), model_options.get('inten_checkpoint'), trial_settings,
-                                    workload(tuned['batch_size'], tuned['num_gpu_workers']), model,
+                                    workload(tuned['batch_size'], tuned['gpu_workers_per_gpu'] *
+                                        max(1, len(simulator['cuda_devices'].split(',')))), model,
                                     model_options.get('checkpoint'), getattr(args, 'benchmark_smiles', None))
         # Untimed warm-up: the first run pays for cold imports and checkpoint reads, which would favour later trials.
         run_trial(tuned['batch_size'], WARMUP_MOLECULES)
@@ -410,18 +432,17 @@ def setup(args, model_options: dict, find_python, batch_defaults: dict | None = 
         # ICEBERG worker count is a second independent tuning dimension. Keep
         # the selected batch and fixed cohort; require a measured throughput gain.
         if model == 'iceberg':
-            devices = max(1, len(simulator['cuda_devices'].split(',')))
-            chosen_workers = simulator['num_gpu_workers']
+            chosen_workers = tuned['gpu_workers_per_gpu']
             for per_gpu in (3, 4):
-                trial_settings['num_gpu_workers'] = per_gpu * devices
+                trial_settings['gpu_workers_per_gpu'] = per_gpu
                 trial = run_trial(best)
                 trials.append(trial)
                 if fits(trial) and trial['spectra_per_second'] >= 1.05 * tuned['spectra_per_second']:
-                    chosen_workers = per_gpu * devices
+                    chosen_workers = per_gpu
                     tuned['spectra_per_second'] = trial['spectra_per_second']
-            simulator['num_gpu_workers'] = chosen_workers
+            tuned['gpu_workers_per_gpu'] = chosen_workers
         if model == 'iceberg':
-            simulator['shard_size'] = min(2048, max(256, 8 * best))
+            tuned['shard_size'] = min(2048, max(256, 8 * best))
         status = 'benchmarked'
     batch_defaults = batch_defaults or {}
     features = hostprobe.batch_workers(host['cpu_threads'], host['ram_total_gb'],
@@ -447,55 +468,3 @@ def setup(args, model_options: dict, find_python, batch_defaults: dict | None = 
             'mcp_worker_settings': stage_settings,
             'notes': notes, 'trials': trials,
             'config': str(LOCAL_CONFIG)}
-
-
-def setup_pool(servers_path: Path, probe: bool = True) -> dict:
-    """Validate private endpoint configuration and save it without copying credentials or weights."""
-    from msms_structure_elucidation.mcp.fleet import Endpoint
-    servers = json.loads(servers_path.read_text())
-    if not isinstance(servers, dict) or not servers:
-        raise ValueError('The servers file must contain a nonempty JSON mapping of endpoint names to settings')
-    reports = {}
-    identities = {}
-    for name, settings in servers.items():
-        remote = Endpoint(name, settings)
-        if settings.get('enabled', True):
-            reports[name] = remote.call('probe') if probe else {'status': 'not_probed'}
-            overrides = {**settings.get('feature_config', {}).get('mcp', {}), **settings.get('mcp', {})}
-            stage_keys = ('feature_cpu_workers', 'feature_preparation_workers',
-                          'feature_scoring_workers', 'feature_output_workers')
-            if settings.get('features') and not settings.get('config') and not any(k in overrides for k in stage_keys):
-                slots = settings.get('max_jobs', 'auto')
-                if slots in (None, 'auto'):
-                    slots = overrides.get('max_concurrent_jobs', reports[name].get('max_concurrent_jobs'))
-                if slots not in (None, 'auto'):
-                    from msms_structure_elucidation.mcp.cpu_pool import stage_defaults
-                    if settings.get('backend', 'local') == 'local' and 'gpus' in reports[name]:
-                        devices = overrides.get('gpu_devices')
-                        allowed = set(map(int, devices)) if devices is not None else None
-                        detected = sum(allowed is None or gpu['index'] in allowed for gpu in reports[name]['gpus'])
-                        slots = min(int(slots), max(1, detected))
-                    target = settings.setdefault('feature_config', {}).setdefault('mcp', {})
-                    for key, value in stage_defaults(int(slots)).items():
-                        target.setdefault(key, value)
-                    reports[name]['stage_worker_settings'] = {key: target[key] for key in
-                        ('feature_preparation_workers', 'feature_scoring_workers', 'feature_output_workers', 'max_cpu_jobs')}
-                    remote = Endpoint(name, settings)
-            if probe and settings.get('features'):
-                reports[name]['features'] = {}
-                for model in settings.get('models',[]):
-                    result = remote.call('worker-probe',{'model':model})
-                    identity = result['contract']
-                    if not identity.get('ready'):
-                        raise ValueError(f'{name} cannot run {model} features: {identity.get("missing")}')
-                    scientific = {key:identity[key] for key in ('weights','source','adapter','sparse_k')}
-                    if model in identities and identities[model]!=scientific:
-                        raise ValueError(f'{name}: all {model} feature workers must use the same approved weights and source')
-                    identities[model] = scientific
-                    reports[name]['features'][model] = result
-    mcp = {'backend':'pool','servers':servers,
-           'feature_placement':'workers' if any(node.get('features') for node in servers.values()) else 'coordinator'}
-    if identities:
-        mcp['approved_model_identities'] = identities
-    save_local({'mcp': mcp, 'execution': {'mode': 'local'}})
-    return {'backend': 'pool', 'servers': reports, 'config': str(LOCAL_CONFIG)}

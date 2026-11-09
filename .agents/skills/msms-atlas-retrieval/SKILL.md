@@ -8,7 +8,7 @@ Use this skill to match experimental MS/MS spectra against the public ICEBERG Pu
 
 Read [saved pipeline answers](../../../docs/pipeline-preferences.md) and reuse the collision-energy unit, search route and intended model when their scope/context matches. Ask only for missing or conflicting choices and save the answers. For model-backed work, confirm the exact checkpoint paths with `msms-setup`. With MCP connected, call `server_info` first and use its tools.
 
-For an analysis without a supplied formula, follow [formula search](../../../docs/formula-search.md). Recommend BUDDY’s top three and reuse a matching user choice or ask once between that and mass filtering. With MCP, use `infer_formulas` after BUDDY is selected; with GLACIER, pass the selected hypotheses to `search_pubchem_formulas`. Use `search_pubchem_mass` only for the selected mass-filtering route. Keep the choice and its input context in the local preferences.
+For an analysis without a supplied formula, follow [formula search](../../../docs/formula-search.md). Recommend BUDDY’s top three and reuse a matching user choice or ask once between that and mass filtering. For a single unknown with MCP, use `infer_formulas` after BUDDY is selected; with GLACIER, pass the selected hypotheses to `search_pubchem_formulas`. Use `search_pubchem_mass` only for the selected mass-filtering route. Keep the choice and its input context in the local preferences. For multiple unknowns, first generate a saved queue with written code and submit it through `elucidate_spectra`, following [batch queue execution](../../../docs/mcp-execution.md#batch-queue-execution). Workers own formula/candidate/atlas preparation, missing GPU predictions and independent ranking; the agent monitors and reviews results rather than dispatching these stages for each unknown.
 
 ## Monitor progress and review early
 
@@ -22,7 +22,7 @@ A different local ICEBERG checkpoint may produce different predictions. Mixing t
 
 > The atlas uses ICEBERG 2.1 trained on NIST'23. Local predictions use your selected checkpoint, which may differ from the atlas weights. Atlas spectra are preferred where suitable; each local prediction is labelled with its checkpoint.
 
-For **GLACIER**, predict every candidate with the confirmed GLACIER weights; no open GLACIER atlas is available. Use `score_candidates` for an explicit candidate list, or `search_pubchem_mass` for direct mass search.
+For **GLACIER**, predict every candidate with the confirmed GLACIER weights; no open GLACIER atlas is available. Use `predict_and_score_candidates` for an explicit candidate list, or `search_pubchem_mass` for direct mass search.
 
 ## Atlas retrieval
 
@@ -58,6 +58,6 @@ If needed, clone [coleygroup/ms-pred](https://github.com/coleygroup/ms-pred) and
 
 Inspect `retrieval.json`, including `formula_results`, energy pairs, source provenance and `qc`. Direct mass search also records candidate manifests, per-formula counts and `prediction_complete`. Empty searches are valid outcomes; incomplete lookups, missing required model assets and prediction failures must be reported explicitly. `no_atlas_coverage` can be followed by PubChem candidate prediction; review the spectrum and formula evidence before choosing FRIGID when no candidate formula is available.
 
-Rank by mean entropy similarity across all supplied collision energies, excluding the precursor. Explained intensity and unmatched peaks support review; similarity is not identification probability. Flag positional isomers that these spectra cannot distinguish. For many features, use `batch` with the selected route and host-tuned worker/memory settings.
+Rank by mean entropy similarity across all supplied collision energies, excluding the precursor. Explained intensity and unmatched peaks support review; similarity is not identification probability. Flag positional isomers that these spectra cannot distinguish. For multiple unknowns, use the staged queue with the selected route and host-tuned worker/memory settings; the legacy CLI `batch` alone does not provide separate preparation, GPU and ranking queues.
 
 Open `msms-visualize` and share its localhost URL as the primary result. The viewer supports paired-energy spectra, predicted fragments, candidate comparisons and saved review notes; the basic `report.html` provides a simpler offline report.

@@ -13,7 +13,8 @@ from pathlib import Path
 
 from msms_structure_elucidation.mcp.jobs import write_json
 
-FIELDS = ['time', 'index', 'uuid', 'name', 'utilization_pct', 'memory_used_mib', 'memory_total_mib', 'foreign_pids']
+FIELDS = ['time', 'index', 'uuid', 'name', 'utilization_pct', 'memory_used_mib', 'memory_total_mib', 'foreign_pids',
+          'monotonic_time']
 
 
 def sample(selector: str) -> list[dict]:
@@ -44,16 +45,22 @@ def sample(selector: str) -> list[dict]:
         if not all(math.isfinite(value) for value in counters):
             raise RuntimeError('GPU activity counters are unavailable')
         rows.append(dict(zip(FIELDS, [time.time(), index, uuid, name, *counters,
-                                     ','.join(foreign.get(uuid, []))])))
+                                     ','.join(foreign.get(uuid, [])), time.monotonic()])))
     return rows
 
 
-def summarize(path: Path, start: float, end: float) -> dict:
+def summarize(path: Path, start: float, end: float, elapsed_seconds: float | None = None) -> dict:
     """Report time bounds and every sample; no filtering to active-only measurements."""
     devices = {}
+    previous = {}
+    regressions = 0
     if path.is_file():
         with path.open() as stream:
             for row in csv.DictReader(stream):
+                wall_time = float(row['time'])
+                if row['uuid'] in previous and wall_time < previous[row['uuid']]:
+                    regressions += 1
+                previous[row['uuid']] = wall_time
                 device = devices.setdefault(row['uuid'], {'index': row['index'], 'name': row['name'],
                     'samples': 0, 'utilization_sum': 0., 'peak_memory_mib': 0., 'foreign_compute_observed': False})
                 device['samples'] += 1
@@ -62,7 +69,10 @@ def summarize(path: Path, start: float, end: float) -> dict:
                 device['foreign_compute_observed'] |= bool(row['foreign_pids'])
     for device in devices.values():
         device['mean_utilization_pct'] = device.pop('utilization_sum') / device['samples']
-    return {'available': bool(devices), 'start': start, 'end': end, 'elapsed_seconds': max(0., end - start),
+    return {'available': bool(devices), 'start': start, 'end': end,
+            'elapsed_seconds': max(0., end - start if elapsed_seconds is None else elapsed_seconds),
+            'elapsed_clock': 'wall' if elapsed_seconds is None else 'monotonic',
+            'wall_clock_regressions': regressions,
             'window': 'runner task, including model startup, native preparation, writers and publication; excludes queue and runner import',
             'devices': devices}
 
@@ -84,6 +94,7 @@ class GpuMonitor:
 
     def __enter__(self):
         self.start = time.time()
+        self.monotonic_start = time.monotonic()
         if self.selector and self.interval > 0 and shutil.which('nvidia-smi'):
             self.thread = threading.Thread(target=self._record, daemon=True)
             self.thread.start()
@@ -105,7 +116,10 @@ class GpuMonitor:
         self.stop.set()
         if self.thread:
             self.thread.join(timeout=12)
-        summary = summarize(self.folder / 'gpu-samples.csv', self.start, time.time())
+        monotonic_end = time.monotonic()
+        summary = summarize(self.folder / 'gpu-samples.csv', self.start, time.time(),
+                            monotonic_end - self.monotonic_start)
+        summary.update(monotonic_start=self.monotonic_start, monotonic_end=monotonic_end)
         summary.update(query_selector=self.selector, requested_interval_seconds=self.interval, errors=self.errors)
         summary['host_utc_offset_seconds'] = datetime.datetime.now().astimezone().utcoffset().total_seconds()
         write_json(self.folder / 'gpu-metrics.json', summary)

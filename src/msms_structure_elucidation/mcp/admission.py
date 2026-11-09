@@ -16,12 +16,11 @@ def request_stage(row: dict) -> str | None:
         return None
     if row.get('awaiting_scheduler_confirmation'):
         return 'execution'
-    worker = row.get('worker_status') or {}
-    phase = row.get('phase') or worker.get('phase')
-    if row.get('state') in ('done','failed','cancelled') or (phase=='result_collection' and worker.get('state')=='done'):
+    phase = row.get('phase')
+    if row.get('state') in ('done','failed','cancelled'):
         return 'delivery'
     if phase in ('cpu_scoring','cpu_output','waiting_output') or (
-            phase=='waiting_cpu' and (row.get('scoring_job') or worker.get('scoring_job'))):
+            phase=='waiting_cpu' and row.get('scoring_job')):
         return 'postprediction'
     return 'execution'
 
@@ -59,9 +58,10 @@ def failure_signature(message: str) -> str | None:
         'tls_certificate': ('certificate_verify_failed', 'certificate verify failed'),
         'missing_dependency': ('modulenotfounderror:', 'no module named '),
         'model_configuration': ('checkpoint required', 'checkpoint does not match', 'native source differs',
-                                'package source differs', 'checkpoints are required'),
+                                'package source differs', 'checkpoints are required', 'atom features'),
         'pubchem_rate_limit': ('http error 429', 'too many requests'),
         'storage_capacity': ('disk quota exceeded', 'no space left on device', '[errno 122]', '[errno 28]'),
+        'shared_filesystem': ('stale file handle', '[errno 116]'),
     }.items():
         if any(term in text for term in terms):
             return signature

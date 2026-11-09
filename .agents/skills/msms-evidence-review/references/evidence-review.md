@@ -1,6 +1,6 @@
 # Evidence-review checklist
 
-Apply the same checklist in direct and delegated reviews. Assess every result, including high-scoring candidates and no-candidate outcomes. Begin when a stable per-feature result is available; other features may still be running.
+Apply the same checklist in direct and delegated reviews. Assess every feature whose review is enabled by the [batch analysis policy](../../../../docs/agent-analysis-policy.md), including high-scoring candidates and no-candidate outcomes. Begin when a stable per-feature result is available; other features may still be running.
 
 - Verify the feature, original experimental input, precursor/adduct, neutral formula hypotheses and their source, model/atlas/checkpoint provenance, and collision-energy values, units and acquisition mode. Keep inferred formulas distinct from supplied formulas. Record conflicts as unresolved input issues.
 - Compare leading candidates against the full experimental spectra at every supplied collision energy. Check `energy_alignment` and the actual observed/predicted spectra, not only aggregate scores. For stepped acquisition, inspect the composite comparison and its component provenance; do not manufacture separate component observations.

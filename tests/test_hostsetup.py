@@ -41,13 +41,15 @@ class RecommendTest(unittest.TestCase):
     def test_laptop_and_a5000_hosts(self):
         laptop = hostprobe.recommend(host([gpu(0, 8.0, 7.8)]))
         self.assertEqual((laptop['cuda_devices'], laptop['batch_size'], laptop['num_cpu_workers'],
-                          laptop['num_gpu_workers']), ('0', 16, 16, 2))
+                          laptop['gpu_workers_per_gpu']), ('0', 16, 16, 2))
         a5000 = hostprobe.recommend(host([gpu(0, 24.0, 2.0), gpu(1, 24.0, 23.7)]))
-        self.assertEqual((a5000['cuda_devices'], a5000['batch_size'], a5000['num_gpu_workers']), ('1', 128, 2))
+        self.assertEqual((a5000['cuda_devices'], a5000['batch_size'], a5000['gpu_workers_per_gpu']), ('1', 128, 2))
         self.assertEqual(a5000['shard_size'], 1024)
 
-    def test_two_free_gpus_double_workers_and_cpu_only_bounds_ram(self):
-        self.assertEqual(hostprobe.recommend(host([gpu(0, 24.0, 23.5), gpu(1, 24.0, 23.5)]))['num_gpu_workers'], 4)
+    def test_two_free_gpus_keep_per_gpu_workers_and_cpu_only_bounds_ram(self):
+        recommendation = hostprobe.recommend(host([gpu(0, 24.0, 23.5), gpu(1, 24.0, 23.5)]))
+        self.assertEqual(recommendation['gpu_workers_per_gpu'], 2)
+        self.assertEqual(recommendation['cuda_devices'], '0,1')
         cpu = hostprobe.recommend(host([], threads=32, ram=16.0))
         self.assertEqual((cpu['cuda_devices'], cpu['num_cpu_workers']), (None, 4))
 
@@ -104,29 +106,6 @@ class BatchConcurrencyTest(unittest.TestCase):
 
 
 class TuneTest(unittest.TestCase):
-    def test_pool_setup_records_worker_ratio_and_retains_explicit_tuning(self):
-        contract = {'ready': True, 'weights': {'checkpoint':'same'}, 'source':'native',
-                    'adapter':'package', 'sparse_k':100}
-        calls = []
-        def probe(endpoint, operation, payload=None):
-            calls.append((endpoint.name, operation, dict(endpoint.settings.get('feature_config', {}).get('mcp', {}))))
-            return {'max_concurrent_jobs':8} if operation=='probe' else {'contract':contract}
-        with tempfile.TemporaryDirectory() as tmp:
-            source = Path(tmp)/'servers.json'
-            base = {'transport':'local', 'job_root':str(Path(tmp)/'jobs'), 'features':True,
-                    'models':['glacier'], 'max_jobs':'auto'}
-            source.write_text(json.dumps({'new':base, 'tuned':{**base, 'feature_config':{
-                'mcp':{'feature_preparation_workers':10,'feature_scoring_workers':3,'feature_output_workers':4}}}}))
-            with patch('msms_structure_elucidation.mcp.fleet.Endpoint.call',new=probe), \
-                    patch.object(hostsetup,'save_local') as save:
-                hostsetup.setup_pool(source)
-            nodes=save.call_args.args[0]['mcp']['servers']
-            configured=nodes['new']['feature_config']['mcp']
-            self.assertEqual((configured['feature_preparation_workers'],configured['feature_scoring_workers'],
-                              configured['feature_output_workers'],configured['max_cpu_jobs']), (16,4,8,'auto'))
-            self.assertEqual(nodes['tuned']['feature_config']['mcp']['feature_preparation_workers'],10)
-            self.assertEqual(next(row[2] for row in calls if row[:2]==('new','worker-probe')),
-                             configured)
 
     def test_setup_records_separate_eight_gpu_stage_counts(self):
         with tempfile.TemporaryDirectory() as tmp, \
@@ -144,29 +123,6 @@ class TuneTest(unittest.TestCase):
             self.assertEqual(report['mcp_worker_settings'], saved['mcp'])
             self.assertFalse(saved['host_profile']['pipeline_workers']['measured'])
 
-    def test_pool_worker_ratio_respects_allowed_physical_gpu_capacity(self):
-        contract = {'ready': True, 'weights': {'checkpoint': 'same'}, 'source': 'native',
-                    'adapter': 'package', 'sparse_k': 100}
-        def probe(endpoint, operation, payload=None):
-            if operation == 'probe':
-                return {'max_concurrent_jobs': 8, 'gpus': [gpu(i, 24, 24) for i in range(3)]}
-            return {'contract': contract}
-        with tempfile.TemporaryDirectory() as tmp:
-            source = Path(tmp) / 'servers.json'
-            base = {'transport': 'local', 'job_root': str(Path(tmp) / 'jobs'),
-                    'features': True, 'models': ['glacier'], 'max_jobs': 8,
-                    'mcp': {'gpu_devices': [1]}}
-            source.write_text(json.dumps({'local': base, 'scheduled': {**base, 'backend': 'slurm'}}))
-            with patch('msms_structure_elucidation.mcp.fleet.Endpoint.call', new=probe), \
-                    patch.object(hostsetup, 'save_local') as save:
-                hostsetup.setup_pool(source)
-            nodes = save.call_args.args[0]['mcp']['servers']
-            local = nodes['local']['feature_config']['mcp']
-            scheduled = nodes['scheduled']['feature_config']['mcp']
-            self.assertEqual((local['feature_preparation_workers'], local['feature_scoring_workers'],
-                              local['feature_output_workers']), (2, 1, 1))
-            self.assertEqual((scheduled['feature_preparation_workers'], scheduled['feature_scoring_workers'],
-                              scheduled['feature_output_workers']), (16, 4, 8))
 
     def test_setup_handles_auto_preparation_and_explicit_legacy_shared_workers(self):
         machine = host([gpu(0, 24, 1), gpu(1, 24, 24)])
@@ -217,7 +173,7 @@ class TuneTest(unittest.TestCase):
             self.assertEqual(tested, [128, 128, 256])
             self.assertEqual(trial.call_args.args[6], 'glacier')
             self.assertEqual(report['simulator']['glacier']['batch_size'], 128)
-            self.assertEqual(report['simulator']['glacier']['num_gpu_workers'], 1)
+            self.assertEqual(report['simulator']['glacier']['gpu_workers_per_gpu'], 1)
             self.assertEqual(report['simulator']['glacier']['spectra_per_second'], 100)
             self.assertNotIn('batch_size', report['simulator'])
             self.assertNotIn('num_gpu_workers', report['simulator'])
@@ -258,7 +214,7 @@ class LocalConfigTest(unittest.TestCase):
                 with patch('sys.stderr') as stderr:
                     merged = config.settings()
                 simulator = merged['models']['simulator']
-                self.assertEqual((simulator['batch_size'], simulator['instrument'], simulator['shard_size']),
+                self.assertEqual((simulator['iceberg']['batch_size'], simulator['instrument'], simulator['iceberg']['shard_size']),
                                  (64, 'QTOF', 256))
                 self.assertIn('elsewhere', ''.join(call.args[0] for call in stderr.write.call_args_list))
                 self.assertNotEqual(merged['_config_digest'],
@@ -276,8 +232,9 @@ class RemoteTest(unittest.TestCase):
             result = hostsetup.setup_remote(remote_args())
             saved = config.read_yaml(Path(tmp) / 'local.yaml')
         argv = run.call_args.args[0]
-        self.assertEqual(argv[:6], ['ssh', '-o', 'BatchMode=yes', '-o', 'Port=2222', 'gpu-box'])
-        self.assertEqual(argv[6], 'source ~/env/bin/activate ms-pred && python3 -')
+        self.assertEqual(argv[:5], ['ssh', '-o', 'BatchMode=yes', '-o', 'Port=2222'])
+        self.assertEqual(argv[-2], 'gpu-box')
+        self.assertEqual(argv[-1], 'source ~/env/bin/activate ms-pred && python3 -')
         self.assertIn('def recommend', run.call_args.kwargs['input'])
         self.assertEqual(result['status'], 'probed_not_installed')
         self.assertEqual(saved['execution']['recommended']['batch_size'], 128)
