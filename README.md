@@ -12,7 +12,7 @@ Ask Codex or Claude Code to analyze an experimental tandem mass spectrum and exp
 
 Choose one and follow its official installation guide: [Codex](https://learn.chatgpt.com/docs/quickstart) or [Claude Code](https://code.claude.com/docs/en/quickstart). Install it on your computer and sign in.
 
-Depending on your account and usage, you may need a paid monthly plan or usage credits. See [Codex plans](https://learn.chatgpt.com/docs/pricing) or [Claude Code access options](https://code.claude.com/docs/en/quickstart#before-you-begin).
+Depending on your account and usage, you may need a paid monthly plan or usage credits. See [Codex plans](https://learn.chatgpt.com/docs/pricing) or [Claude Code pricing](https://claude.com/pricing).
 
 ### 2. Ask it to install these skills
 
