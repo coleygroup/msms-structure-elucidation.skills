@@ -630,10 +630,12 @@ def _prepare_feature(store: JobStore, feature: str) -> str | None:
         Path(formulas_file).write_text('\n'.join(params['formulas']) + '\n')
     args = argparse.Namespace(input=str(spectrum), collision_unit=params['collision_unit'],
         output_dir=str(folder / 'retrieval'), config=str(config_path), prepare_only=True,
-        model=params.get('model', 'iceberg'), formula=params.get('formula'), formulas_file=formulas_file,
+        model=params.get('model'), formula=params.get('formula'), formulas_file=formulas_file,
         mass_only=request['task'] == 'search_pubchem_mass', instrument=params.get('instrument'),
         top_k=params.get('top_k', 10), ms1_ppm=params.get('ppm'), ms2_ppm=None,
         formula_elements=params.get('elements'), no_report=True, score_no_report=False, atlas_mgf=None,
+        atlas_only=params.get('atlas_only', False),
+        fresh_predictions=params.get('fresh_predictions', False),
         ms_pred_python=sys.executable, no_pubchem=False, pubchem_fallback=False)
     try:
         cli.run(args)

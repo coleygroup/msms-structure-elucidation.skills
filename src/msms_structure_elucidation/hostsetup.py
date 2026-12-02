@@ -15,7 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from msms_structure_elucidation import hostprobe
-from msms_structure_elucidation.config import LOCAL_CONFIG, overlay, read_yaml, gpu_workers_per_gpu, normalize_model_profiles
+from msms_structure_elucidation.config import DEFAULT_MODEL, LOCAL_CONFIG, overlay, read_yaml, gpu_workers_per_gpu, normalize_model_profiles
 
 MEMORY_LIMIT = 0.8  # peak GPU memory fraction a tuned batch size may reach
 MAX_TRIALS = 6
@@ -229,7 +229,7 @@ def check_interpreters(paths: dict, run=subprocess.run) -> list[str]:
             continue
         configured = paths.get(section, {})
         if section == 'simulator':
-            selected = configured.get('model', 'iceberg')
+            selected = configured.get('model') or DEFAULT_MODEL
             modules = (*modules, f'ms_pred.{selected}.{selected}_elucidation')
         code = ('import importlib\nproblems=[]\n'
                 'for name in %r:\n'
@@ -392,7 +392,7 @@ def setup(args, model_options: dict, find_python, batch_defaults: dict | None = 
     recommended = hostprobe.recommend(host)
     notes = recommended.pop('notes')
     simulator = {'cuda_devices': recommended['cuda_devices']}
-    model = model_options.get('model', 'iceberg')
+    model = model_options.get('model') or DEFAULT_MODEL
     if model == 'glacier':
         # Tuning GLACIER must not replace a previously measured ICEBERG profile.
         simulator = {'cuda_devices': recommended['cuda_devices']}

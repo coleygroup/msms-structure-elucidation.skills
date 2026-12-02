@@ -18,8 +18,8 @@ from pathlib import Path
 
 from msms_structure_elucidation import hostprobe
 from msms_structure_elucidation.pubchem import DEFAULT_ELEMENTS
-from msms_structure_elucidation.atlas import AtlasNoEntry, download_mgf
-from msms_structure_elucidation.config import asset, choice, settings, gpu_workers_per_gpu, simulator_profile
+from msms_structure_elucidation.atlas import ATLAS_SOURCES, BASE_URL, AtlasNoEntry, download_mgf, validate_atlas_mgf
+from msms_structure_elucidation.config import DEFAULT_MODEL, asset, choice, settings, gpu_workers_per_gpu, simulator_profile
 from msms_structure_elucidation.report import write_report
 from msms_structure_elucidation.spectrum import adduct_hypothesis, inspect_ms, mass_tolerance, with_adduct
 
@@ -128,7 +128,7 @@ def worker(python: str, action: str, **kwargs):
     raise RuntimeError(f'No worker result: {run.stdout[-2000:]}')
 
 
-def _model_options(args, config: dict, default_model='iceberg') -> dict:
+def _model_options(args, config: dict, default_model=DEFAULT_MODEL) -> dict:
     model_cfg = config.get('models', {}).get('simulator', {})
     model = getattr(args, 'model', None) or model_cfg.get('model') or default_model
     tuned = simulator_profile(model_cfg, model)
@@ -161,13 +161,13 @@ def _model_options(args, config: dict, default_model='iceberg') -> dict:
     return options
 
 
-def _pubchem_formula_map(args, config: dict, model_options: dict) -> str | None:
+def _pubchem_formula_map(args, config: dict, model_options: dict, *, required: bool = True) -> str | None:
     """Resolve an explicit index or the conventional file in the selected checkout."""
     supplied = getattr(args, 'pubchem_formula_map', None)
     configured = config.get('models', {}).get('retrieval', {}).get('pubchem_formula_map')
     path = str(Path(supplied).expanduser().resolve()) if supplied else asset(configured, config)
     if path:
-        if not Path(path).is_file():
+        if required and not Path(path).is_file():
             raise FileNotFoundError(f'Configured PubChem formula index is missing: {path}')
         return path
     if model_options.get('ms_pred_dir'):
@@ -201,6 +201,14 @@ def _same_adduct(a: str, b: str) -> bool:
     return norm(a) == norm(b)
 
 
+def _rank_atlas(python: str, atlas_model: str, **kwargs) -> dict:
+    """Rank an MGF and label the shortlist with the atlas that supplied it."""
+    ranked = worker(python, 'rank', **kwargs)
+    for candidate in ranked['candidates']:
+        candidate['source'] = ATLAS_SOURCES[atlas_model]
+    return ranked
+
+
 def _save(result: dict, out: Path, no_report=False) -> None:
     out.mkdir(parents=True, exist_ok=True)
     (out / 'retrieval.json').write_text(json.dumps(result, indent=2, allow_nan=False))
@@ -215,8 +223,6 @@ def _simulate_shards(python: str, path: Path, mgf: Path | None, formula: str, un
     from msms_structure_elucidation.worker import sort_candidates
     if not options['ms_pred_dir']:
         raise FileNotFoundError('Set --ms-pred-dir or models.simulator.ms_pred_src to an ms-pred checkout for local model inference')
-    if mgf is not None and options['model'] != 'iceberg':
-        raise ValueError('Atlas energy fallback uses ICEBERG on every atlas structure; set --model iceberg')
     required = ('checkpoint',) if options['model'] == 'glacier' else ('gen_checkpoint', 'inten_checkpoint')
     if not all(options.get(k) and Path(options[k]).is_file() for k in required):
         raise FileNotFoundError(f'{options["model"].upper()} checkpoints are required for prediction. Set them in configs/local.yaml or via CLI; see ms-pred README for public weights.')
@@ -279,10 +285,12 @@ def _simulate_shards(python: str, path: Path, mgf: Path | None, formula: str, un
 
 
 def _check_search_options(args: argparse.Namespace) -> None:
-    """Reject conflicting mass-only inputs before any lookup or scientific work."""
+    """Reject conflicting spectrum sources before any lookup or scientific work."""
+    if getattr(args, 'fresh_predictions', False) and (getattr(args, 'atlas_only', False) or getattr(args, 'atlas_mgf', None)):
+        raise ValueError('--fresh-predictions cannot be combined with --atlas-only or --atlas-mgf')
     if not getattr(args, 'mass_only', False):
         return
-    for option in ('formula', 'formulas_file', 'atlas_mgf', 'no_pubchem', 'pubchem_fallback'):
+    for option in ('formula', 'formulas_file', 'atlas_only', 'atlas_mgf', 'no_pubchem', 'pubchem_fallback'):
         if getattr(args, option, None):
             raise ValueError('--mass-only cannot be combined with --' + option.replace('_', '-'))
     ppm = getattr(args, 'ms1_ppm', None)
@@ -329,6 +337,39 @@ def _mass_formula_candidates(python: str, path: Path, group: dict, record: dict,
     return candidates
 
 
+def _pubchem_formula_group(args, config: dict, options: dict, python: str, formula: str,
+                           data: dict, ppm: float, warnings: list[str]) -> dict:
+    """Prefer the configured formula index and fall back to the online candidate list."""
+    from msms_structure_elucidation import pubchem
+
+    formula_map = _pubchem_formula_map(args, config, options)
+    if formula_map:
+        group = worker(python, 'pubchem-formula', formula=formula, formula_map=formula_map,
+                       precursor_mz=data['parentmass'], adduct=data['adduct'], ms1_ppm=ppm,
+                       prediction_cache=options.get('prediction_cache'), ms_pred_dir=options.get('ms_pred_dir'))
+        if group is not None:
+            return group
+        warnings.append(f'{formula} is absent from the local PubChem snapshot; using the online formula search.')
+    return pubchem.candidates_for_formula(formula, data['parentmass'], data['adduct'], ppm)
+
+
+def _atlas_file(args, config: dict, out: Path, formula: str, model: str, adduct: str) -> Path:
+    """Select the supplied export or download the formula into the model's cache."""
+    if args.atlas_mgf:
+        mgf = Path(args.atlas_mgf).resolve()
+        validate_atlas_mgf(mgf, model)
+        return mgf
+    cache_dir = Path(getattr(args, 'atlas_cache_dir', None) or out / 'atlas').resolve()
+    if model == 'glacier':
+        cache_dir /= model
+        supported = next((ion for ion in ('[M+H]+', '[M-H]-') if _same_adduct(adduct, ion)), None)
+        if supported is None:
+            raise AtlasNoEntry(f'GLACIER PubChem atlas does not offer adduct {adduct}')
+        adduct = supported
+    base_url = getattr(args, 'atlas_url', None) or config.get('models', {}).get('retrieval', {}).get('atlas_url', BASE_URL)
+    return download_mgf(formula, adduct, cache_dir / f'{formula}_{adduct.replace("/", "_")}.mgf', base_url, model=model)
+
+
 def run(args):
     _check_search_options(args)
     mass_only = getattr(args, 'mass_only', False)
@@ -338,9 +379,9 @@ def run(args):
     data = inspect_ms(path, args.collision_unit)
     config = settings(getattr(args, 'config', None))
     model_options = _model_options(args, config)
-    direct_formulas = not mass_only and model_options['model'] == 'glacier'
-    if direct_formulas and getattr(args, 'atlas_mgf', None):
-        raise ValueError('GLACIER predicts PubChem candidates; --atlas-mgf is an ICEBERG input')
+    atlas_only = getattr(args, 'atlas_only', False)
+    model = model_options['model']
+    direct_formulas = not mass_only and getattr(args, 'fresh_predictions', False)
     top_k = getattr(args, 'top_k', None) or config.get('models', {}).get('retrieval', {}).get('top_k', 10)
     shard_size = getattr(args, 'model_shard_size', None) or simulator_profile(
         config.get('models', {}).get('simulator', {}), model_options['model']).get('shard_size', 256)
@@ -356,6 +397,9 @@ def run(args):
               'formula_results': [], 'config': config['_config_path'],
               'model_settings': model_options, 'search_mode': 'pubchem-mass' if mass_only else
               'pubchem-formulas' if direct_formulas else 'atlas'}
+    if result['search_mode'] == 'atlas':
+        result['atlas_model'] = model
+        result['atlas_only'] = atlas_only
     if data.get('acquisition_mode') == 'stepped':
         result.update(acquisition_mode='stepped', stepped_collision=data['stepped_collision'])
     if data['header_units'] and data['header_units'] != [args.collision_unit]:
@@ -459,6 +503,8 @@ def run(args):
     formulas = list(dict.fromkeys(formulas))
     if any(not re.fullmatch(r'(?:[A-Z][a-z]?\d*)+', formula) for formula in formulas):
         raise ValueError('Use neutral molecular formulas in element-count notation, for example C6H12O6')
+    if getattr(args, 'atlas_mgf', None) and len(formulas) > 1:
+        raise ValueError('--atlas-mgf can only be used with one formula')
     result['formula'] = formulas[0] if formulas else None
     if not formulas:
         result['status'] = 'no_candidates' if mass_only else 'needs_formula'
@@ -474,50 +520,53 @@ def run(args):
         record = {'formula': formula, 'status': 'running'}
         result['formula_results'].append(record)
         try:
-            if mass_only or direct_formulas:
-                if direct_formulas:
-                    from msms_structure_elucidation import pubchem
-                    formula_map = _pubchem_formula_map(args, config, model_options)
-                    group = None
-                    if formula_map:
-                        python = python or model_python(python_option)
-                        group = worker(python, 'pubchem-formula', formula=formula, formula_map=formula_map,
-                            precursor_mz=data['parentmass'], adduct=data['adduct'], ms1_ppm=tolerance['ms1_ppm'],
-                            prediction_cache=model_options.get('prediction_cache'),
-                            ms_pred_dir=model_options.get('ms_pred_dir'))
-                        if group is None:
-                            result['warnings'].append(f'{formula} is absent from the local PubChem snapshot; using the online formula search.')
-                    mass_groups[formula] = group if group is not None else pubchem.candidates_for_formula(
-                        formula, data['parentmass'], data['adduct'], tolerance['ms1_ppm'])
+            mgf = None
+            if not (mass_only or direct_formulas):
+                try:
+                    mgf = _atlas_file(args, config, out, formula, model, data['adduct'])
+                    coverage = worker(python, 'atlas-info', spectrum=path, mgf=mgf, formula=formula,
+                        experimental_unit=args.collision_unit,
+                        energies=','.join(str(row['model_energy_ev']) for row in data['energy_mapping']))
+                    record.update(atlas_mgf=str(mgf), library_structures=coverage['library_structures'],
+                                  missing_energies_ev=coverage['missing_energies_ev'])
+                    if not coverage['library_structures']:
+                        raise AtlasNoEntry(f'No usable {model.upper()} atlas structures for {formula}')
+                except AtlasNoEntry as exc:
+                    if atlas_only or model == 'iceberg':
+                        raise
+                    mgf = None
+                    record.update(reason='atlas_entry_missing', atlas_coverage=str(exc))
+            if mgf is None:
+                record.setdefault('reason', 'mass_only_direct_prediction' if mass_only else 'formula_direct_prediction')
+                if not mass_only:
+                    mass_groups[formula] = _pubchem_formula_group(args, config, model_options, python, formula,
+                                                                data, tolerance['ms1_ppm'], result['warnings'])
                     record['candidate_source'] = {key: mass_groups[formula][key] for key in
                         ('source', 'coverage_scope', 'formula_index', 'formula_index_sha256', 'dataset_url',
                          'index_records', 'excluded_records') if key in mass_groups[formula]}
-                record['prediction_source'] = f'local {model_options["model"].upper()}'
-                record['reason'] = 'formula_direct_prediction' if direct_formulas else 'mass_only_direct_prediction'
+                record['prediction_source'] = f'local {model.upper()}'
                 record['pubchem_structures'] = len(mass_groups[formula]['candidates'])
                 python = python or model_python(python_option)
                 candidates.extend(_mass_formula_candidates(python, path, mass_groups[formula], record,
                     args.collision_unit, out, model_options, result['instrument'], shard_size, top_k,
                     getattr(args, 'prepare_only', False)))
                 continue
-            if args.atlas_mgf and len(formulas) > 1:
-                raise ValueError('--atlas-mgf can only be used with one formula')
-            cache_dir = Path(getattr(args, 'atlas_cache_dir', None) or out / 'atlas').resolve()
-            mgf = Path(args.atlas_mgf).resolve() if args.atlas_mgf else download_mgf(formula, data['adduct'], cache_dir / f'{formula}_{data["adduct"].replace("/", "_")}.mgf',
-                getattr(args, 'atlas_url', None) or config.get('models', {}).get('retrieval', {}).get('atlas_url', 'https://iceberg-ms.mit.edu'))
-            coverage = worker(python, 'atlas-info', spectrum=path, mgf=mgf, formula=formula,
-                experimental_unit=args.collision_unit,
-                energies=','.join(str(row['model_energy_ev']) for row in data['energy_mapping']))
-            record.update({'atlas_mgf': str(mgf), 'library_structures': coverage['library_structures'],
-                'missing_energies_ev': coverage['missing_energies_ev']})
             atlas_adduct = _mgf_adduct(mgf)
-            if atlas_adduct and _same_adduct(atlas_adduct, data['adduct']) is False:
-                # The public atlas holds [M+H]+ predictions only; use its structures, not its spectra.
+            if model == 'glacier' and not atlas_adduct:
+                raise ValueError(f'GLACIER atlas MGF has no adduct metadata: {mgf}')
+            if atlas_adduct and not _same_adduct(atlas_adduct, data['adduct']):
                 record['atlas_adduct'] = atlas_adduct
-            if (coverage['missing_energies_ev'] or 'atlas_adduct' in record) and coverage['library_structures']:
+            if atlas_only and 'atlas_adduct' in record:
+                record.update(status='no_atlas_coverage', scored_structures=0, prediction_source=ATLAS_SOURCES[model],
+                              reason=f'Atlas adduct {atlas_adduct} differs from experimental adduct {data["adduct"]}')
+                continue
+            if coverage['missing_energies_ev'] and atlas_only:
+                result['warnings'].append(f'{formula}: some atlas structures lack the required rounded-eV energies '
+                                          f'{coverage["missing_energies_ev"]}. Ranking requires every supplied energy.')
+            if not atlas_only and (coverage['missing_energies_ev'] or 'atlas_adduct' in record):
                 record['status'] = 'model_fallback'
                 record['reason'] = 'atlas_lacks_adduct' if 'atlas_adduct' in record else 'no_exact_atlas_energy'
-                record['prediction_source'] = 'local ICEBERG'
+                record['prediction_source'] = f'local {model.upper()}'
                 simulated, simulated_count = _simulate_shards(python, path, mgf, formula, args.collision_unit, out,
                     model_options, result['instrument'],
                     shard_size, top_k, coverage['smiles'], getattr(args, 'prepare_only', False))
@@ -525,28 +574,27 @@ def run(args):
                 record['status'] = 'ranked' if simulated else 'no_model_predictions'
                 record['scored_structures'] = simulated_count
             else:
-                if getattr(args, 'prepare_only', False) and coverage['library_structures']:
+                if getattr(args, 'prepare_only', False):
                     # Atlas spectra are already predicted; leave experimental ranking
                     # to the independent CPU scoring queue, just like cache hits.
                     record.update(status='prepared_atlas', scored_structures=0,
-                                  prediction_source='public ICEBERG atlas')
+                                  prediction_source=ATLAS_SOURCES[model])
                     continue
-                ranked = worker(python, 'rank', spectrum=path, mgf=mgf, formula=formula,
-                    top_k=top_k, experimental_unit=args.collision_unit) if coverage['library_structures'] else {
-                    'candidates': [], 'scored_structures': 0}
+                ranked = _rank_atlas(python, model, spectrum=path, mgf=mgf, formula=formula,
+                    top_k=top_k, experimental_unit=args.collision_unit)
                 record['scored_structures'] = ranked['scored_structures']
                 candidates.extend(ranked['candidates'])
-                record['status'] = 'ranked' if ranked['candidates'] else 'no_atlas_coverage' if not coverage['library_structures'] else 'no_comparable_candidates'
-                record['prediction_source'] = 'public ICEBERG atlas'
+                record['status'] = 'ranked' if ranked['candidates'] else 'no_comparable_candidates'
+                record['prediction_source'] = ATLAS_SOURCES[model]
         except Exception as exc:
             if isinstance(exc, AtlasNoEntry):
-                record['status'] = 'no_atlas_coverage'
-                record['reason'] = str(exc)
+                record.update(status='no_atlas_coverage', reason=str(exc), scored_structures=0,
+                              prediction_source=ATLAS_SOURCES[model])
             elif isinstance(exc, ValueError) and str(exc).startswith('Formula/adduct precursor mismatch'):
                 record['status'] = 'formula_incompatible'
                 record['reason'] = str(exc)
             else:
-                record['status'] = 'blocked_model_assets' if isinstance(exc, FileNotFoundError) and record.get('reason') in ('no_exact_atlas_energy', 'atlas_lacks_adduct', 'mass_only_direct_prediction', 'formula_direct_prediction') else 'error'
+                record['status'] = 'blocked_model_assets' if isinstance(exc, FileNotFoundError) and record.get('reason') in ('no_exact_atlas_energy', 'atlas_lacks_adduct', 'atlas_entry_missing', 'mass_only_direct_prediction', 'formula_direct_prediction') else 'error'
                 record['error'] = str(exc)
                 operational_error = exc
                 break
@@ -567,13 +615,19 @@ def _finalize_result(result: dict, data: dict, candidates: list, operational_err
                      direct_formulas: bool, formulas: list, mass_groups: dict, top_k: int, out: Path) -> None:
     """Publish the same ranking, accounting and peak evidence after either execution route."""
     from msms_structure_elucidation.worker import sort_candidates
-    if (mass_only or direct_formulas) and operational_error:
+    if operational_error:
         attempted = {row['formula'] for row in result['formula_results']}
         result['formula_results'].extend({'formula': formula, 'status': 'not_processed',
             'candidate_structures': len(mass_groups[formula]['candidates']) if formula in mass_groups else None,
             'reason': 'A previous formula failed; resume after resolving the error.'}
             for formula in formulas if formula not in attempted)
     result['candidates'] = sort_candidates(candidates)[:top_k]
+    if result.get('atlas_model') == 'glacier':
+        sources = {row.get('prediction_source') for row in result['formula_results']}
+        if {ATLAS_SOURCES['glacier'], 'local GLACIER'} <= sources:
+            warning = 'Ranking combines GLACIER atlas and local predictions. Unverified checkpoint equivalence can affect score comparability.'
+            if warning not in result['warnings']:
+                result['warnings'].append(warning)
     if result['candidates']:
         best = result['candidates'][0]
         result['formula'] = best['formula']
@@ -600,8 +654,11 @@ def _finalize_result(result: dict, data: dict, candidates: list, operational_err
         not mass_only and all(r['status'] == 'no_atlas_coverage' for r in result['formula_results']) else 'no_candidates')
     if mass_only or direct_formulas:
         result['prediction_complete'] = not operational_error and result['status'] != 'needs_adduct'
+    if mass_only or direct_formulas or result.get('atlas_only'):
         result['scored_structures'] = sum(r.get('scored_structures', 0) for r in result['formula_results'])
-    if result['status'] == 'no_atlas_coverage':
+    if result['status'] == 'no_atlas_coverage' and result.get('atlas_only'):
+        result['warnings'].append(f'No {ATLAS_SOURCES[result["atlas_model"]]} entry matched the searched formulas and adduct.')
+    elif result['status'] == 'no_atlas_coverage':
         result['next_step'] = 'iceberg-pubchem'
         result['warnings'].append(
             'No ICEBERG Atlas entry for the searched formulas. Predict their PubChem structures with ICEBERG: '
@@ -649,7 +706,8 @@ def review(args):
         raise ValueError('Review requires an adduct; supply an >ionization header and rerun retrieval')
     spectrum = result.get('resolved_input') or result['input']
     config = settings(getattr(args, 'config', None))
-    options = _model_options(args, config, default_model='glacier')
+    model = getattr(args, 'model', None) or result.get('model_settings', {}).get('model') or result.get('atlas_model')
+    options = _model_options(argparse.Namespace(**{**vars(args), 'model': model}), config)
     formula = getattr(args, 'formula', None) or result.get('formula')
     if not formula:
         raise ValueError('Review needs a molecular formula; rerun retrieval with --formula')
@@ -668,10 +726,10 @@ def review(args):
     existing = list(result.get('candidates', []))
     atlas_mgf = next((r.get('atlas_mgf') for r in result.get('formula_results', []) if r['formula'] == formula), result.get('atlas_mgf'))
     if atlas_mgf and Path(atlas_mgf).exists() and not any(
-            row.get('missing_energies_ev') or row.get('atlas_adduct')
+            (row.get('missing_energies_ev') and not result.get('atlas_only')) or row.get('atlas_adduct')
             for row in result.get('formula_results', []) if row['formula'] == formula) \
             and _same_adduct(_mgf_adduct(Path(atlas_mgf)) or result.get('adduct', '[M+H]+'), result.get('adduct', '[M+H]+')):
-        atlas = worker(python, 'rank', spectrum=spectrum, mgf=atlas_mgf,
+        atlas = _rank_atlas(python, result.get('atlas_model', 'iceberg'), spectrum=spectrum, mgf=atlas_mgf,
                        formula=formula, top_k=100000,
                        experimental_unit=result['collision_unit'])
         atlas_candidates = atlas['candidates']
@@ -770,10 +828,17 @@ def _batch_feature(key, row, context: dict) -> dict:
     except OSError as exc:
         return {'feature_id': feature, 'status': 'error', 'output_dir': str(target), 'error': str(exc)}
     file_hash = digest.hexdigest()
+    search_options = {key: getattr(args, key, None) for key in (
+        'mass_only', 'ms1_ppm', 'ms2_ppm', 'formula_elements', 'no_pubchem', 'pubchem_fallback')}
+    if getattr(args, 'atlas_only', False):
+        search_options['atlas_only'] = True
+    if getattr(args, 'fresh_predictions', False):
+        search_options['fresh_predictions'] = True
+    if not search_options['mass_only'] and context.get('model') == 'glacier':
+        search_options.setdefault('fresh_predictions', False)
     signature = hashlib.sha256(json.dumps([file_hash, unit, formula,
         formula_list_hash, config_hash, asset_versions, args.model, args.ms_pred_dir,
-        row.get('instrument') or args.instrument, args.cuda_devices, args.top_k, args.atlas_url,
-        {key: getattr(args, key, None) for key in ('mass_only', 'ms1_ppm', 'ms2_ppm', 'formula_elements', 'no_pubchem', 'pubchem_fallback')}],
+        row.get('instrument') or args.instrument, args.cuda_devices, args.top_k, args.atlas_url, search_options],
         sort_keys=True).encode()).hexdigest()
     if old.get('signature') == signature and (target / 'retrieval.json').is_file() and not getattr(args, 'no_prediction_cache', False):
         previous = json.loads((target / 'retrieval.json').read_text())
@@ -791,8 +856,7 @@ def _batch_feature(key, row, context: dict) -> dict:
         no_prediction_cache=getattr(args, 'no_prediction_cache', False),
         **{key: getattr(args, key, None) for key in ('num_writers', 'num_h5_chunks', 'feat_cache_size', 'sparse_k')},
         atlas_mgf=None, atlas_cache_dir=str(cache), atlas_url=args.atlas_url,
-        top_k=args.top_k, no_report=args.no_report,
-        **{key: getattr(args, key, None) for key in ('mass_only', 'ms1_ppm', 'ms2_ppm', 'formula_elements', 'no_pubchem', 'pubchem_fallback')})
+        top_k=args.top_k, no_report=args.no_report, **search_options)
     try:
         run(opts)
         status = json.loads((target / 'retrieval.json').read_text())['status']
@@ -818,8 +882,8 @@ def batch(args):
     asset_versions = {key: (model_options[key], Path(model_options[key]).stat().st_size,
         Path(model_options[key]).stat().st_mtime_ns) for key in ('checkpoint', 'gen_checkpoint', 'inten_checkpoint')
         if model_options.get(key) and Path(model_options[key]).is_file()}
-    formula_map = _pubchem_formula_map(args, config, model_options)
-    if formula_map:
+    formula_map = _pubchem_formula_map(args, config, model_options, required=False)
+    if formula_map and Path(formula_map).is_file():
         stat = Path(formula_map).stat()
         asset_versions['pubchem_formula_map'] = (formula_map, stat.st_size, stat.st_mtime_ns)
     defaults = config.get('models', {}).get('batch', {})
@@ -857,7 +921,8 @@ def batch(args):
         jobs[key] = row
     feature_counts = Counter(feature for feature, _ in jobs)
     context = {'args': args, 'out': out, 'cache': cache, 'feature_counts': feature_counts,
-               'formula_list_hash': formula_list_hash, 'config_hash': config_hash, 'asset_versions': asset_versions}
+               'formula_list_hash': formula_list_hash, 'config_hash': config_hash, 'asset_versions': asset_versions,
+               'model': model_options['model']}
     # Processes, not threads: formula inference and atlas scoring are CPU-bound Python, and MSBuddy keeps
     # global state. Each worker loads ms-pred once and serves many features; spawn avoids forking threads.
     spawn = multiprocessing.get_context('spawn')
@@ -1052,6 +1117,11 @@ def _search_arguments(parser: argparse.ArgumentParser) -> None:
     """Add the shared candidate-source and mass-tolerance options to run and batch."""
     parser.add_argument('--mass-only', action='store_true',
                         help='search all eligible PubChem mass matches, skip formula prediction and atlas retrieval, and predict every candidate')
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument('--atlas-only', action='store_true',
+                        help='rank precomputed PubChem spectra without local prediction')
+    source.add_argument('--fresh-predictions', action='store_true',
+                        help='predict the PubChem candidate pool with the selected model weights')
     parser.add_argument('--ms1-ppm', type=float,
                         help='positive precursor/neutral-mass search tolerance in ppm (Q-TOF 10, Orbitrap 5 by default)')
     parser.add_argument('--ms2-ppm', type=float,
@@ -1101,7 +1171,7 @@ def main(argv=None):
     command.add_argument('--instrument', help='model instrument; otherwise .ms >instrumentation, then config')
     command.add_argument('--cuda-devices', help='GPU IDs, for example 0; or MSMS_CUDA_DEVICES')
     command.add_argument('--model', choices=['iceberg', 'glacier'], default=None,
-                         help='prediction model; GLACIER predicts PubChem candidates for every selected formula')
+                         help='select the model and its atlas for formula searches (default: GLACIER)')
     command.add_argument('--checkpoint')
     command.add_argument('--gen-checkpoint')
     command.add_argument('--inten-checkpoint')
@@ -1132,7 +1202,7 @@ def main(argv=None):
     reviewer.add_argument('--model-batch-size', type=int)
     reviewer.add_argument('--model-cpu-workers', type=int, help='ms-pred num_cpu_workers')
     reviewer.add_argument('--gpu-workers-per-gpu', '--model-gpu-workers', dest='model_gpu_workers', type=int, help='parallel prediction workers per allocated GPU')
-    reviewer.add_argument('--model', choices=['glacier', 'iceberg'], default='glacier')
+    reviewer.add_argument('--model', choices=['glacier', 'iceberg'], help='model override for additional predictions')
     reviewer.add_argument('--checkpoint', help='GLACIER checkpoint')
     reviewer.add_argument('--gen-checkpoint', help='ICEBERG generation checkpoint')
     reviewer.add_argument('--inten-checkpoint', help='ICEBERG intensity checkpoint')

@@ -13,6 +13,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from msms_structure_elucidation.spectrum import is_gc_instrument, model_instrument
+
 
 def _request(smiles: list[str], energies: list, nce: bool, adduct: str, instrument: str | None,
         checkpoint: str, cuda_devices: str | None, batch_size: int, num_cpu_workers: int,
@@ -35,14 +37,14 @@ def _request(smiles: list[str], energies: list, nce: bool, adduct: str, instrume
                            'The requested inference settings were not ignored.')
     folder = Path(tempfile.mkdtemp(prefix='msms-glacier-', dir=work_dir))
     labels = folder / 'candidates.tsv'
-    instrument = common.normalize_instrument(instrument)
+    instrument = model_instrument(instrument)
     with labels.open('w', newline='') as stream:
         writer = csv.DictWriter(stream, fieldnames=['spec', 'smiles', 'ionization', 'instrument',
                                                    'inchikey', 'precursor', 'collision_energies'], delimiter='\t')
         writer.writeheader()
         for index, smi in enumerate(smiles):
             precursor = common.mass_from_smi(smi) + common.ion2mass[adduct]
-            ev = [common.nce_to_ev(e, precursor) if nce and not common.is_gc_instrument(instrument) else e
+            ev = [common.nce_to_ev(e, precursor) if nce and not is_gc_instrument(instrument) else e
                   for e in energies]
             writer.writerow({'spec': f'candidate_{index}', 'smiles': common.rm_stereo(smi),
                 'ionization': adduct, 'instrument': instrument, 'inchikey': common.inchikey_from_smiles(smi),

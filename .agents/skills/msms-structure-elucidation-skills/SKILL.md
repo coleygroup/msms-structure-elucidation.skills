@@ -14,19 +14,21 @@ Accept experimental `.ms` spectra, feature-table/MGF exports, raw/mzML data, or 
 
 ## Coordinate the workflow
 
+Use GLACIER by default and ICEBERG when requested. Both models have public atlases of predicted spectra for PubChem structures, excluding exact matches to NIST library structures. Prefer the selected atlas for most searches so complete matches can be ranked on CPU without GPU inference. [Atlas retrieval](../msms-atlas-retrieval/SKILL.md)
+
 Apply [agent analysis by batch size](../../../docs/agent-analysis-policy.md) to the full requested unknown set. Below 10 unknowns, keep the existing agent-review and user-selected follow-up workflow. At 10 or more, default to automated preparation, prediction, ranking and reporting; do not start agent reviews, proposals or FRIGID, or ask per-feature follow-up questions, unless explicitly requested. Reuse matching user choices and preserve original batch size across chunks and delegated tasks. Register the matching Stop-hook policy.
 
-For multiple unknowns, first create or reuse written code to build a persistent queue from the requested input manifest. Use this skill's `scripts/prepare_queue.py` and the existing `elucidate_spectra` backend when available; follow [batch queue execution](../../../docs/mcp-execution.md#batch-queue-execution). CPU workers prepare formulas/candidates and look up suitable ICEBERG atlas spectra, GPU workers consume missing-prediction jobs, and separate CPU ranking workers score each unknown. Workers advance dependencies and take subsequent jobs automatically. Do not dispatch formula, retrieval, prediction and ranking calls yourself for each unknown or wait for one unknown before admitting another.
+For multiple unknowns, first create or reuse written code to build a persistent queue from the requested input manifest. Use this skill's `scripts/prepare_queue.py` and the existing `elucidate_spectra` backend when available; follow [batch queue execution](../../../docs/mcp-execution.md#batch-queue-execution). CPU workers prepare formulas/candidates and look up suitable spectra in the selected atlas, GPU workers consume missing-prediction jobs, and separate CPU ranking workers score each unknown. Workers advance dependencies and take subsequent jobs automatically. Do not dispatch formula, retrieval, prediction and ranking calls yourself for each unknown or wait for one unknown before admitting another.
 
 For a converted manifest with confirmed NCE, GLACIER and the selected BUDDY route:
 
 ```bash
 python .agents/skills/msms-structure-elucidation-skills/scripts/prepare_queue.py \
   --manifest converted/manifest.csv --collision-unit NCE \
-  --model glacier --search buddy_top3 --output results/batch/queue.json
+  --search buddy_top3 --output results/batch/queue.json
 ```
 
-Submit the saved `submission` object with MCP `elucidate_spectra` after `server_info`. Use the confirmed model and search route; `--search mass --ppm <tolerance>` selects direct mass filtering. Preserve the inventory of every requested feature, including blocked/excluded rows. If the staged backend is unavailable, write or adapt a durable CPU → GPU → ranking runner before launching; the legacy CLI `batch` overlaps whole-feature processes but does not provide these independent stage queues.
+A formula-guided queue uses the selected atlas first. Apply `--atlas-only` for stored spectra only or `--fresh-predictions` for an explicit request for fresh prediction throughout. Use `--search mass --ppm <tolerance>` for direct PubChem mass filtering and fresh prediction. Submit the saved `submission` object with MCP `elucidate_spectra` after `server_info`. Preserve the inventory of every requested feature, including blocked/excluded rows. If the staged backend is unavailable, write or adapt a durable runner before launching. The legacy CLI `batch` overlaps whole-feature processes.
 
 The agent owns scientific choices, evidence review and interpretation. Written code owns routine execution, dependency transitions, bounded retries and progress receipts. After launch, monitor the workers, review stable results as they arrive when agent review is enabled, and intervene in execution when an error or verified stall needs repair. Keep unaffected workers running while a scientific choice is pending.
 

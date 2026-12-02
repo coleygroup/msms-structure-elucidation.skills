@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 from msms_structure_elucidation import cli
-from msms_structure_elucidation.config import asset
+from msms_structure_elucidation.config import DEFAULT_MODEL, asset
 from msms_structure_elucidation.spectrum import inspect_ms
 from msms_structure_elucidation.pubchem import DEFAULT_ELEMENTS
 
@@ -54,7 +54,8 @@ def _interpreter(path: str | None, config: dict) -> str | None:
     return str(interpreter.absolute()) if interpreter.is_file() else None
 
 
-def missing_assets(task: str, config: dict, model: str = 'iceberg', num_rounds: int = 0) -> list[str]:
+def missing_assets(task: str, config: dict, model: str = DEFAULT_MODEL, num_rounds: int = 0,
+                   fresh_predictions: bool = False) -> list[str]:
     """Config keys this server still needs for a task; empty when the task can run."""
     sim, denovo = _section(config, 'simulator'), _section(config, 'denovo')
     missing = []
@@ -62,7 +63,8 @@ def missing_assets(task: str, config: dict, model: str = 'iceberg', num_rounds: 
                 'search_pubchem_formulas','elucidate_feature','infer_formulas','retrieve_atlas'):
         if not _interpreter(sim.get('python') or os.environ.get('MS_PRED_PYTHON'), config):
             missing.append('models.simulator.python')
-    if task in ('predict_spectra', 'predict_and_score_candidates', 'score_candidates', 'search_pubchem_mass', 'search_pubchem_formulas'):
+    if task in ('predict_spectra', 'predict_and_score_candidates', 'score_candidates', 'search_pubchem_mass') or (
+            task == 'search_pubchem_formulas' and fresh_predictions):
         if not _file(sim.get('ms_pred_src'), config):
             missing.append('models.simulator.ms_pred_src')
         keys = ('glacier_ckpt',) if model == 'glacier' else ('gen_ckpt', 'inten_ckpt')
@@ -82,7 +84,10 @@ def missing_assets(task: str, config: dict, model: str = 'iceberg', num_rounds: 
 def model_identity(params: dict, config: dict) -> dict:
     """Fingerprint the selected model and accessible assets for one execution backend."""
     from msms_structure_elucidation.prediction_cache import file_fingerprint, source_fingerprint
-    model = params.get('model') or _section(config, 'simulator').get('model', 'iceberg')
+    model = params.get('model') or _section(config, 'simulator').get('model') or DEFAULT_MODEL
+    if params.get('atlas_only'):
+        return {'model': model, 'config': config.get('_config_digest'), 'atlas_only': True,
+                'adapter': source_fingerprint(Path(__file__).parents[1])}
     options = _simulator_options(config, model, None)
     keys = ('checkpoint',) if model == 'glacier' else ('gen_checkpoint', 'inten_checkpoint')
     root = Path(config.get('mcp', {}).get('job_root', 'results/mcp_jobs')).expanduser().resolve() / 'fingerprints'
@@ -239,8 +244,9 @@ def predict_and_score_candidates(params: dict, job_dir: Path, config: dict, devi
 
 
 def retrieve_atlas(params: dict, job_dir: Path, config: dict, devices: str | None, log) -> dict:
-    """Use the shared workflow service with an explicit ICEBERG model and saved configuration."""
-    return _candidate_search(params, job_dir, config, devices, 'iceberg', False, True)
+    """Rank spectra from the selected PubChem atlas using the shared workflow service."""
+    model = params.get('model') or _section(config, 'simulator').get('model') or DEFAULT_MODEL
+    return _candidate_search(params, job_dir, config, devices, model, False, True)
 
 
 def search_pubchem_mass(params: dict, job_dir: Path, config: dict, devices: str | None, log) -> dict:
@@ -254,7 +260,6 @@ def _candidate_search(params: dict, job_dir: Path, config: dict, devices: str | 
     from msms_structure_elucidation.mcp.jobs import write_json
     from msms_structure_elucidation.mcp.pipeline import group_size
     path = _spectrum(params, job_dir)
-    metadata = inspect_ms(path, params['collision_unit'])['metadata']
     out = job_dir / 'retrieval'
     config_path = job_dir / 'config.json'
     if not config_path.is_file():
@@ -268,9 +273,11 @@ def _candidate_search(params: dict, job_dir: Path, config: dict, devices: str | 
         formulas_file=str(listing) if listing else None, ms_pred_python=_ms_pred_python(config),
         ms1_ppm=params.get('ppm'), ms2_ppm=params.get('ms2_ppm'),
         formula_elements=params.get('elements', DEFAULT_ELEMENTS), top_k=params.get('top_k', 10),
-        instrument=_instrument(params, metadata, config), cuda_devices=devices or '',
-        model_shard_size=params.get('shard_size') or group_size(config, model),
-        no_report=no_report, atlas_mgf=None, no_pubchem=False, pubchem_fallback=False)
+        instrument=params.get('instrument'), cuda_devices=devices or '',
+        model_shard_size=None if params.get('atlas_only') else params.get('shard_size') or group_size(config, model),
+        no_report=no_report, atlas_mgf=None, atlas_only=params.get('atlas_only', False),
+        fresh_predictions=params.get('fresh_predictions', False),
+        no_pubchem=False, pubchem_fallback=False)
     code = cli.run(args)
     result_path = out / 'retrieval.json'
     if code or not result_path.is_file():
@@ -426,7 +433,7 @@ def summarize(task: str, result: dict, params: dict) -> dict:
         return {'status': result['status'], 'formula': result.get('formula'), 'warnings': result.get('warnings', []),
                 'formula_results': result.get('formula_results', []), 'next_step': result.get('next_step'),
                 'candidates': [_candidate(row) for row in result.get('candidates', [])], 'review_evidence': evidence,
-                **{key: result[key] for key in ('pubchem_mass_search', 'prediction_complete', 'scored_structures',
+                **{key: result[key] for key in ('atlas_model', 'pubchem_mass_search', 'prediction_complete', 'scored_structures',
                                                'adduct', 'adduct_source', 'adduct_hypotheses',
                                                'retrieval_path', 'report_path') if key in result}}
     if task == 'predict_fingerprint_mist':

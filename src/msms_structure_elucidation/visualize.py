@@ -308,7 +308,7 @@ def client_result(result: dict, top_k: int | None = None, max_exp_peaks: int | N
               'collision_unit', 'energy_mapping', 'acquisition_mode', 'stepped_collision',
               'warnings', 'library_structures', 'review_evidence', 'review',
               'next_step', 'status', 'formula_results', 'instrument', 'mass_tolerance',
-              'search_mode', 'pubchem_mass_search', 'prediction_complete', 'scored_structures')
+              'search_mode', 'atlas_model', 'atlas_only', 'pubchem_mass_search', 'prediction_complete', 'scored_structures')
     return {**{k: result[k] for k in fields if k in result}, 'spectra': spectra, 'candidates': candidates}
 
 
@@ -423,6 +423,7 @@ def _summarize(index: int, result_path: Path) -> tuple[dict, list[str]]:
         'energies_ev': energies, 'outcome': _outcome(result), 'candidates': len(candidates),
         'top_similarity': top.get('entropy_similarity'), 'top_explained': top.get('explained_intensity'),
         'top_source': top.get('source'), 'top_smiles': top.get('smiles'), 'top_model': model_label(top),
+        'atlas_model': result.get('atlas_model'),
         'ranked_candidates': [{'smiles': c.get('smiles'),
                                'entropy_similarity': c.get('entropy_similarity')}
                               for c in candidates[:10]],

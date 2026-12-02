@@ -11,10 +11,15 @@ from pathlib import Path
 
 def build_queue(rows: list[dict], base: Path, model: str, search: str,
                 collision_unit: str | None = None, ppm: float | None = None,
-                elements: str | None = None, top_k: int = 10) -> dict:
+                elements: str | None = None, top_k: int = 10, atlas_only: bool = False,
+                fresh_predictions: bool = False) -> dict:
     """Embed ready spectra and preserve blocked/excluded rows for later reconciliation."""
     if top_k < 1 or (ppm is not None and (not math.isfinite(ppm) or ppm <= 0)):
         raise ValueError('top_k and ppm must be positive finite values')
+    if atlas_only and search == 'mass':
+        raise ValueError('--atlas-only uses formula search; use the atlas WebUI for mass-based atlas retrieval')
+    if atlas_only and fresh_predictions:
+        raise ValueError('Choose --atlas-only or --fresh-predictions')
     features, inventory = [], []
     seen = set()
     for number, row in enumerate(rows, 1):
@@ -60,7 +65,12 @@ def build_queue(rows: list[dict], base: Path, model: str, search: str,
                       collision_unit=unit)
     if not inventory:
         raise ValueError('No requested features found')
-    return {'schema_version': 1, 'submission': {'features': features, 'model': model, 'search': search},
+    submission = {'features': features, 'model': model, 'search': search}
+    if atlas_only:
+        submission['atlas_only'] = True
+    if fresh_predictions:
+        submission['fresh_predictions'] = True
+    return {'schema_version': 1, 'submission': submission,
             'inventory': inventory, 'counts': {'requested': len(inventory), 'ready': len(features),
                                              'not_ready': len(inventory) - len(features)}}
 
@@ -71,8 +81,11 @@ def main() -> None:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument('--manifest', type=Path, help='CSV with feature_id, ms_path/input, status and collision_unit')
     source.add_argument('--input', type=Path, nargs='+', help='Selected .ms files; stems must be distinct')
-    parser.add_argument('--model', choices=['iceberg', 'glacier'], required=True, help='Confirmed model')
+    parser.add_argument('--model', choices=['iceberg', 'glacier'], default='glacier', help='Prediction model (default: GLACIER)')
     parser.add_argument('--search', choices=['buddy_top3', 'mass'], required=True, help='Confirmed search route')
+    spectrum_source = parser.add_mutually_exclusive_group()
+    spectrum_source.add_argument('--atlas-only', action='store_true', help='Rank precomputed spectra without model fallback')
+    spectrum_source.add_argument('--fresh-predictions', action='store_true', help='Predict every PubChem candidate')
     parser.add_argument('--collision-unit', choices=['NCE', 'eV'], help='Verified fallback for rows missing a unit')
     parser.add_argument('--ppm', type=float, help='Confirmed precursor mass tolerance')
     parser.add_argument('--elements', help='Confirmed formula element filter')
@@ -88,7 +101,7 @@ def main() -> None:
         rows = [{'ms_path': str(path.expanduser().resolve())} for path in args.input]
         base = Path.cwd()
     queue = build_queue(rows, base, args.model, args.search, args.collision_unit,
-                        args.ppm, args.elements, args.top_k)
+                        args.ppm, args.elements, args.top_k, args.atlas_only, args.fresh_predictions)
     queue['source_manifest'] = str(manifest) if args.manifest else None
     output = args.output.expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)

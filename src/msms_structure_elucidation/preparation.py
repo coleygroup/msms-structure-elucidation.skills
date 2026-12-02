@@ -12,7 +12,7 @@ from pathlib import Path
 from msms_structure_elucidation.mcp.jobs import read_json, write_json
 from msms_structure_elucidation.prediction_cache import (
     cache_root, digest, file_fingerprint, source_fingerprint)
-from msms_structure_elucidation.spectrum import inspect_ms
+from msms_structure_elucidation.spectrum import inspect_ms, model_instrument
 
 
 def record_request(out: Path, spectrum: Path, formula: str, unit: str,
@@ -45,7 +45,7 @@ def record_request(out: Path, spectrum: Path, formula: str, unit: str,
     key = digest([conditions, identity])
     raw_identity = cache.model_identity(options['model'], [options[k] for k in required],
         Path(options['ms_pred_dir']) / 'src/ms_pred', root, data['adduct'],
-        common.normalize_instrument(instrument), options.get('sparse_k', 100))
+        model_instrument(instrument), options.get('sparse_k', 100))
     raw_identity['adapter_sha256'] = cache.adapter_fingerprint(Path(__file__).with_name('worker.py'))
     arguments = dict(smiles=[], energies=conditions['collision_energies'], nce=False,
         adduct=data['adduct'], instrument=instrument, cuda_devices=None, force_recompute=True,
@@ -140,7 +140,8 @@ def score(prepared: Path, python: str) -> dict:
     os.environ['MSMS_PREDICTION_CACHE_ONLY'] = '1'
     try:
         for request in saved.get('atlas_requests', []):
-            ranked = cli.worker(python, 'rank', spectrum=spectrum, mgf=Path(request['mgf']),
+            ranked = cli._rank_atlas(python, result.get('atlas_model', 'iceberg'),
+                spectrum=spectrum, mgf=Path(request['mgf']),
                 formula=request['formula'], top_k=saved['top_k'], experimental_unit=result['collision_unit'])
             candidates.extend(ranked['candidates'])
             record = next(row for row in result['formula_results'] if row['formula']==request['formula'])

@@ -12,6 +12,24 @@ from msms_structure_elucidation.collision import stepped_components
 MASS_TOLERANCE_PPM = {'Q-TOF': (10.0, 20.0), 'Orbitrap': (5.0, 10.0)}
 
 
+def model_instrument(instrument: str | None) -> str:
+    """Use the instrument labels supported by the installed ms-pred release."""
+    from ms_pred import common
+
+    if hasattr(common, 'normalize_instrument'):
+        return common.normalize_instrument(instrument)
+    name = (instrument or '').strip().casefold().replace('-', '').replace(' ', '')
+    return next((value for value in common.instrument2onehot_pos
+                 if value.casefold().replace('-', '') == name), 'Unknown')
+
+
+def is_gc_instrument(instrument: str) -> bool:
+    """Older ms-pred releases expose LC instrument labels only."""
+    from ms_pred import common
+
+    return hasattr(common, 'is_gc_instrument') and common.is_gc_instrument(instrument)
+
+
 def adduct_hypothesis(hypotheses: list[dict], formulas: list[str] | None = None) -> str | None:
     """Use an adduct only when BUDDY supports a single applicable hypothesis."""
     adducts = {row['adduct'] for row in hypotheses if (not formulas or row['formula'] in formulas)

@@ -3,7 +3,7 @@ models:
   simulator:
     ms_pred_src: ''  # clone ms-pred, then set this checkout path
     python: ''  # interpreter with ms_pred; empty: MS_PRED_PYTHON, then discovery
-    model: iceberg
+    model: glacier
     glacier_ckpt: ''  # Public MassSpecGym weights: see ms-pred README; licensed NIST weights can be supplied locally
     gen_ckpt: ''      # ICEBERG generator, when --model iceberg
     inten_ckpt: ''    # ICEBERG intensity, when --model iceberg

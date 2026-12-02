@@ -382,8 +382,8 @@ class TaskTest(unittest.TestCase):
             ckpt.write_text('x')
             config = {'_config_path': str(Path(tmp) / 'c.yaml'),
                       'models': {'simulator': {'python': sys.executable, 'ms_pred_src': tmp, 'gen_ckpt': str(ckpt), 'inten_ckpt': ''}, 'denovo': {}}}
-            self.assertEqual(tasks.missing_assets('predict_spectra', config), ['models.simulator.inten_ckpt'])
-            self.assertEqual(tasks.missing_assets('predict_spectra', config, model='glacier'), ['models.simulator.glacier_ckpt'])
+            self.assertEqual(tasks.missing_assets('predict_spectra', config, model='iceberg'), ['models.simulator.inten_ckpt'])
+            self.assertEqual(tasks.missing_assets('predict_spectra', config), ['models.simulator.glacier_ckpt'])
             self.assertEqual(tasks.missing_assets('retrieve_atlas', config), [])
             self.assertIn('models.denovo.dlm_ckpt', tasks.missing_assets('generate_structures_frigid', config))
             self.assertNotIn('models.denovo.dlm_ckpt', tasks.missing_assets('predict_fingerprint_mist', config))

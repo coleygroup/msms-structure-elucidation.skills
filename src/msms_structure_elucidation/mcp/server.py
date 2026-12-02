@@ -27,7 +27,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
 from msms_structure_elucidation import pubchem
-from msms_structure_elucidation.config import settings, gpu_workers_per_gpu, simulator_profile
+from msms_structure_elucidation.config import DEFAULT_MODEL, settings, gpu_workers_per_gpu, simulator_profile
 from msms_structure_elucidation.mcp import tasks
 from msms_structure_elucidation.mcp.backends import make_backend
 from msms_structure_elucidation.mcp.jobs import ACTIVE, FINISHED, JobStore, read_json
@@ -45,7 +45,7 @@ INSTRUCTIONS = (
     'with elucidate_spectra and the confirmed model/search route; monitor accepted IDs with get_jobs. CPU preparation, GPU prediction '
     'and CPU ranking workers advance dependencies automatically; the agent monitors, reviews evidence '
     'and fixes errors instead of dispatching stages for each unknown. For a single unknown, use '
-    'infer_formulas for BUDDY, search_pubchem_formulas for selected formulas with GLACIER, and '
+    'infer_formulas for BUDDY, retrieve_atlas or search_pubchem_formulas to search the selected model atlas first (GLACIER by default), and '
     'search_pubchem_mass for the chosen mass-only route. Reuse compatible raw predictions across '
     'unknowns, but score and review each experimental spectrum separately. predict_spectra is forward prediction; '
     'score_candidates evaluates complete cached predictions on CPU without inference. Use '
@@ -59,7 +59,7 @@ SpectrumText = Annotated[str | None, Field(description='Experimental spectrum as
 SpectrumPath = Annotated[str | None, Field(description='Path of a .ms file on the server host, instead of spectrum_ms')]
 Wait = Annotated[int | None, Field(description='Seconds to wait for the result before returning a job id; '
                                                'default from the server config')]
-Model = Annotated[Literal['iceberg', 'glacier'], Field(description='Forward model')]
+Model = Annotated[Literal['iceberg', 'glacier'] | None, Field(description='Model override; uses the configured model or GLACIER by default')]
 
 
 def tool(function):
@@ -95,6 +95,10 @@ def _runtime() -> dict:
     if not _RUNTIME:
         configure()
     return _RUNTIME
+
+
+def _selected_model(model: str | None = None) -> str:
+    return model or _runtime()['config'].get('models', {}).get('simulator', {}).get('model') or DEFAULT_MODEL
 
 
 def _spectrum_inputs(params: dict, spectrum_ms: str | None, spectrum_path: str | None,
@@ -200,13 +204,15 @@ async def server_info() -> dict:
                  'awaiting_scheduler_confirmation': runtime['store'].scheduler_pending(row['job_id'], row)}
                 for row in cpu_rows]
     cpu_workload = workload(cpu_rows, config, getattr(backend, 'cpu', backend))
+    default_model = _selected_model()
     models = {task: {'ready': not missing, 'missing': missing}
-              for task in tasks.KINDS for missing in [tasks.missing_assets(task, config)]}
+              for task in tasks.KINDS for missing in [tasks.missing_assets(task, config, model=default_model)]}
     for task in ('predict_spectra', 'predict_and_score_candidates', 'score_candidates', 'search_pubchem_mass', 'search_pubchem_formulas'):
-        missing = tasks.missing_assets(task, config, model='glacier')
-        models[f'{task}(glacier)'] = {'ready': not missing, 'missing': missing}
+        for model in ('iceberg', 'glacier'):
+            missing = tasks.missing_assets(task, config, model=model)
+            models[f'{task}({model})'] = {'ready': not missing, 'missing': missing}
     return {**await asyncio.to_thread(backend.describe), 'job_root': str(runtime['store'].root),
-            'cpu_workload': cpu_workload,
+            'cpu_workload': cpu_workload, 'default_model': default_model,
             'gpu_controls': {
                 'scope': 'The selected execution backend.',
                 'node_devices': config.get('mcp', {}).get('gpu_devices'),
@@ -237,14 +243,23 @@ async def plan_cpu_concurrency(
 async def elucidate_spectra(
         features: Annotated[list[dict], Field(description='Features with unique feature_id, spectrum_ms or spectrum_path, '
             'collision_unit (NCE/eV), optional formula/formulas, instrument and top_k', min_length=1)],
-        model: Model = 'glacier',
-        search: Annotated[Literal['buddy_top3', 'mass'], Field(description='Saved user-selected candidate search route')] = 'buddy_top3') -> dict:
+        model: Model = None,
+        search: Annotated[Literal['buddy_top3', 'mass'], Field(description='Saved user-selected candidate search route')] = 'buddy_top3',
+        atlas_only: Annotated[bool, Field(description='Use only precomputed spectra without model fallback')] = False,
+        fresh_predictions: Annotated[bool, Field(description='Predict the PubChem candidate pool without using atlas spectra')] = False) -> dict:
     """Accept a batch immediately; the backend balances CPU lists, groups predictions and scores each feature."""
     runtime = _runtime()
+    model = _selected_model(model)
     if not runtime['config'].get('mcp', {}).get('feature_pipeline', False):
         raise ValueError('Enable mcp.feature_pipeline for backend-owned feature preparation')
-    _require('search_pubchem_formulas', model=model)
-    identity = await asyncio.to_thread(_model_identity, {'model': model}, runtime['config'])
+    if atlas_only and search == 'mass':
+        raise ValueError('atlas_only uses formula search; use the atlas WebUI for mass-based atlas retrieval')
+    if atlas_only and fresh_predictions:
+        raise ValueError('Choose atlas_only or fresh_predictions')
+    feature_task = 'retrieve_atlas' if atlas_only else 'search_pubchem_mass' if search == 'mass' else 'elucidate_feature'
+    _require('search_pubchem_mass' if search == 'mass' else 'search_pubchem_formulas', model=model,
+             fresh_predictions=fresh_predictions)
+    identity = await asyncio.to_thread(_model_identity, {'model': model, 'atlas_only': atlas_only}, runtime['config'])
 
     def accept() -> list[dict]:
         pending = []
@@ -264,6 +279,10 @@ async def elucidate_spectra(
                 raise ValueError(f'{key}: explicit collision_unit NCE/eV required')
             params = {k:feature[k] for k in ('formula','formulas','instrument','top_k','ppm','elements') if k in feature}
             params.update(feature_id=key, model=model, collision_unit=unit, _model_identity=identity)
+            if atlas_only:
+                params['atlas_only'] = True
+            if fresh_predictions:
+                params['fresh_predictions'] = True
             params.setdefault('top_k', 10)
             if not isinstance(params['top_k'], int) or isinstance(params['top_k'], bool) or params['top_k'] < 1:
                 raise ValueError('top_k must be positive')
@@ -286,7 +305,7 @@ async def elucidate_spectra(
             if search == 'mass' and (params.get('formula') or params.get('formulas')):
                 raise ValueError('Mass-only search must not supply formulas')
             inputs = _spectrum_inputs(params, feature.get('spectrum_ms'), feature.get('spectrum_path'), unit)
-            pending.append(('search_pubchem_mass' if search == 'mass' else 'elucidate_feature', params, inputs))
+            pending.append((feature_task, params, inputs))
         jobs = []
         from msms_structure_elucidation.mcp.features import QUEUE_LOCK
         from msms_structure_elucidation.prediction_cache import file_lock
@@ -321,12 +340,13 @@ async def predict_spectra(
         adduct: Annotated[str, Field(description='Precursor adduct, such as [M+H]+')] = '[M+H]+',
         instrument: Annotated[str | None, Field(description='Orbitrap, QTOF, IT-FT or Unknown; '
                                                          'default models.simulator.instrument')] = None,
-        model: Model = 'iceberg',
+        model: Model = None,
         include_fragments: Annotated[bool, Field(description='Annotate peaks with fragment formula and SMILES')] = True,
         stepped: Annotated[bool, Field(description='Combine component energies into one stepped prediction before normalization')] = False,
         max_peaks: Annotated[int, Field(description='Strongest peaks returned per energy', ge=1)] = 50,
         wait_seconds: Wait = None) -> dict:
     """Forward-predict MS/MS spectra (and fragment assignments) for SMILES with ICEBERG or GLACIER."""
+    model = _selected_model(model)
     _require('predict_spectra', model=model)
     params = {'smiles': smiles, 'collision_energies': collision_energies, 'collision_unit': collision_unit,
               'adduct': adduct, 'instrument': instrument, 'model': model,
@@ -343,9 +363,10 @@ async def score_candidates(
         formula: Annotated[str | None, Field(description='Neutral formula; candidates with another formula are rejected. '
                                                          'Default: >formula in the spectrum')] = None,
         instrument: Annotated[str | None, Field(description='Instrument; default from the spectrum or config')] = None,
-        model: Model = 'iceberg', top_k: Annotated[int, Field(ge=1)] = 10,
+        model: Model = None, top_k: Annotated[int, Field(ge=1)] = 10,
         wait_seconds: Wait = None) -> dict:
     """CPU entropy scoring of all supplied candidates using cached spectra; missing predictions fail without inference."""
+    model = _selected_model(model)
     _require('score_candidates', model=model)
     params = {'smiles': smiles, 'collision_unit': collision_unit, 'formula': formula, 'instrument': instrument,
               'model': model, 'top_k': top_k}
@@ -360,9 +381,10 @@ async def predict_and_score_candidates(
         collision_unit: Unit,
         spectrum_ms: SpectrumText = None, spectrum_path: SpectrumPath = None,
         formula: Annotated[str | None, Field(description='Target neutral formula; default from the spectrum')] = None,
-        instrument: str | None = None, model: Model = 'iceberg',
+        instrument: str | None = None, model: Model = None,
         top_k: Annotated[int, Field(ge=1)] = 10, wait_seconds: Wait = None) -> dict:
     """Automatically predict missing candidate spectra, then rank every supplied structure by entropy similarity."""
+    model = _selected_model(model)
     _require('predict_and_score_candidates', model=model)
     params = {'smiles': smiles, 'collision_unit': collision_unit, 'formula': formula, 'instrument': instrument,
               'model': model, 'top_k': top_k}
@@ -376,11 +398,22 @@ async def retrieve_atlas(
         collision_unit: Unit, spectrum_ms: SpectrumText = None, spectrum_path: SpectrumPath = None,
         formula: Annotated[str | None, Field(description='Neutral formula; otherwise inferred with MSBuddy')] = None,
         instrument: Annotated[str | None, Field(description='Instrument; default from the spectrum or config')] = None,
-        top_k: Annotated[int, Field(ge=1)] = 10, wait_seconds: Wait = None) -> dict:
-    """Rank structures from the public ICEBERG PubChem atlas against an experimental spectrum."""
-    _require('retrieve_atlas')
+        top_k: Annotated[int, Field(ge=1)] = 10, wait_seconds: Wait = None,
+        model: Model = None,
+        formulas: Annotated[list[Annotated[str, Field(pattern=r'^(?:[A-Z][a-z]?\d*)+$')]] | None,
+                            Field(min_length=1, description='Selected neutral formulas; alternative to formula')] = None,
+        atlas_only: Annotated[bool, Field(description='Use only precomputed spectra without model fallback')] = False) -> dict:
+    """Rank against the selected PubChem atlas, using the same model for fallback prediction."""
+    model = _selected_model(model)
+    _require('retrieve_atlas', model=model)
+    if formula and formulas:
+        raise ValueError('Supply formula or formulas')
     params = {'collision_unit': collision_unit, 'formula': formula, 'instrument': instrument,
-              'top_k': top_k, 'model': 'iceberg'}
+              'top_k': top_k, 'model': model}
+    if atlas_only:
+        params['atlas_only'] = True
+    if formulas is not None:
+        params['formulas'] = formulas
     inputs = _spectrum_inputs(params, spectrum_ms, spectrum_path, collision_unit)
     return await _submit('retrieve_atlas', params, inputs, wait_seconds, ctx)
 
@@ -402,18 +435,22 @@ async def infer_formulas(
 
 @tool
 async def search_pubchem_formulas(
-        ctx: Context, collision_unit: Unit, model: Model,
+        ctx: Context, collision_unit: Unit,
         formulas: Annotated[list[Annotated[str, Field(pattern=r'^(?:[A-Z][a-z]?\d*)+$')]],
                             Field(min_length=1, description='Selected neutral formula hypotheses')],
         spectrum_ms: SpectrumText = None, spectrum_path: SpectrumPath = None,
         instrument: str | None = None,
         top_k: Annotated[int, Field(ge=1)] = 10,
         shard_size: Annotated[int | None, Field(ge=1)] = None,
-        wait_seconds: Wait = None) -> dict:
-    """Search selected formulas: GLACIER predicts their PubChem candidates; ICEBERG prefers its atlas."""
-    _require('search_pubchem_formulas', model=model)
+        wait_seconds: Wait = None, model: Model = None,
+        fresh_predictions: Annotated[bool, Field(description='Predict the PubChem candidate pool without using atlas spectra')] = False) -> dict:
+    """Search selected formulas, preferring precomputed spectra from the selected model atlas."""
+    model = _selected_model(model)
+    _require('search_pubchem_formulas', model=model, fresh_predictions=fresh_predictions)
     params = {'collision_unit':collision_unit, 'model':model, 'formulas':formulas,
               'instrument':instrument, 'top_k':top_k, 'shard_size':shard_size}
+    if fresh_predictions:
+        params['fresh_predictions'] = True
     inputs = _spectrum_inputs(params, spectrum_ms, spectrum_path, collision_unit)
     return await _submit('search_pubchem_formulas', params, inputs, wait_seconds, ctx)
 
@@ -421,15 +458,16 @@ async def search_pubchem_formulas(
 @tool
 async def search_pubchem_mass(
         ctx: Context,
-        collision_unit: Unit, model: Model,
+        collision_unit: Unit,
         ppm: Annotated[float, Field(gt=0, allow_inf_nan=False, description='Mass tolerance in ppm about the adduct-corrected neutral monoisotopic mass')],
         spectrum_ms: SpectrumText = None, spectrum_path: SpectrumPath = None,
         elements: Annotated[str, Field(pattern=r'^(?:[A-Z][a-z]?)+$', description='Allowed elements; default CHNOPSClBrFISiBSe')] = 'CHNOPSClBrFISiBSe',
         instrument: Annotated[str | None, Field(description='Instrument; default from spectrum or config')] = None,
         top_k: Annotated[int, Field(ge=1)] = 10,
         shard_size: Annotated[int | None, Field(ge=1, description='Candidate structures per resumable prediction shard')] = None,
-        wait_seconds: Wait = None) -> dict:
+        wait_seconds: Wait = None, model: Model = None) -> dict:
     """Search every eligible PubChem mass match, skip formula prediction and atlas retrieval, predict all candidates and rank across formulas."""
+    model = _selected_model(model)
     _require('search_pubchem_mass', model=model)
     params = {'collision_unit': collision_unit, 'model': model, 'ppm': ppm, 'elements': elements,
               'instrument': instrument, 'top_k': top_k, 'shard_size': shard_size}

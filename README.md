@@ -65,7 +65,7 @@ A molecular formula is optional. If you do not supply one, the agent recommends 
 
 1. Reads or converts the spectrum, checks available acquisition information, and asks you about missing or ambiguous settings.
 2. Uses supplied formulas, inferred hypotheses, or PubChem mass matches within your ppm tolerance. The mass-only route skips formula prediction and ranks candidates across every matched formula.
-3. Uses your confirmed model and weights: ICEBERG can reuse suitable public atlas spectra; GLACIER and mass-only searches predict every candidate. It converts confirmed NCE to integer eV for prediction and compares **all** supplied collision energies.
+3. Defaults to GLACIER. Both models start formula searches with precomputed PubChem atlas spectra, excluding exact NIST library matches. Suitable stored spectra can be ranked on CPU. Select ICEBERG explicitly to use its workflow. When prediction is needed, it uses your confirmed checkpoint. It converts confirmed NCE to integer eV for prediction and compares **all** supplied collision energies.
 4. Reviews every result, checks matched and unexplained peaks, and flags structures these spectra cannot distinguish. It keeps monitoring running analyses and can review finished results while other jobs continue.
 5. If evidence is weak, asks whether you want proposed new structures, FRIGID de novo generation, both, or neither. You can also add candidate structures or review notes for a follow-up analysis.
 

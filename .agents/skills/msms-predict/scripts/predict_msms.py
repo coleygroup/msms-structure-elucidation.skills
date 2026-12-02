@@ -14,7 +14,7 @@ def main(argv: list[str] | None = None) -> int:
     """Run the shared prediction backend with the selected model, environment and weights."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--smiles', required=True)
-    parser.add_argument('--model', choices=['glacier', 'iceberg'], required=True)
+    parser.add_argument('--model', choices=['glacier', 'iceberg'], help='model override (default: GLACIER)')
     parser.add_argument('--collision-energies', type=float, nargs='+', required=True)
     parser.add_argument('--collision-unit', choices=['NCE', 'eV'], required=True,
                         help='user-confirmed unit of the supplied collision energies')
@@ -51,16 +51,17 @@ def main(argv: list[str] | None = None) -> int:
     config = settings(args.config)
     simulator = config.get('models', {}).get('simulator', {})
     options = cli._model_options(args, config)
+    model = options['model']
     for key, option in (('batch_size', 'model_batch_size'), ('num_cpu_workers', 'model_cpu_workers'),
                         ('num_gpu_workers', 'model_gpu_workers')):
         if getattr(args, option) is not None:
             options[key] = getattr(args, option)
     if not options['ms_pred_dir']:
         raise FileNotFoundError('Set --ms-pred-dir or models.simulator.ms_pred_src to the ms-pred checkout')
-    required = ('checkpoint',) if args.model == 'glacier' else ('gen_checkpoint', 'inten_checkpoint')
+    required = ('checkpoint',) if model == 'glacier' else ('gen_checkpoint', 'inten_checkpoint')
     for key in required:
         if not options.get(key) or not Path(options[key]).is_file():
-            raise FileNotFoundError(f'{args.model.upper()} needs a valid {key}; set the corresponding CLI option or configs/local.yaml path')
+            raise FileNotFoundError(f'{model.upper()} needs a valid {key}; set the corresponding CLI option or configs/local.yaml path')
     instrument = cli._instrument(args.instrument or simulator.get('instrument'))
     if not instrument:
         raise ValueError('Set --instrument or models.simulator.instrument to the intended instrument')
@@ -76,8 +77,8 @@ def main(argv: list[str] | None = None) -> int:
             fragments=not args.no_fragments, force_recompute=True,
             **({'stepped': True} if args.stepped else {}), **options)
     if len(predictions) != 1:
-        raise RuntimeError(f'{args.model.upper()} returned {len(predictions)} predictions for one input structure')
-    result = {'model': args.model.upper(), 'collision_unit': args.collision_unit,
+        raise RuntimeError(f'{model.upper()} returned {len(predictions)} predictions for one input structure')
+    result = {'model': model.upper(), 'collision_unit': args.collision_unit,
               'model_settings': options, 'predictions': predictions}
     output = args.output.expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)

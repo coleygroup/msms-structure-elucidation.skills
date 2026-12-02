@@ -101,7 +101,7 @@ class PrepareQueueTests(unittest.TestCase):
         self.assertEqual(queue['counts'], {'requested': 1, 'ready': 0, 'not_ready': 1})
 
     @unittest.skipUnless(importlib.util.find_spec('mcp'), 'MCP extra is not installed')
-    def test_saved_payload_enters_backend_queue_without_running_scientific_stages(self):
+    def test_saved_glacier_atlas_payload_enters_backend_queue_without_running_scientific_stages(self):
         import asyncio
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
@@ -118,17 +118,20 @@ class PrepareQueueTests(unittest.TestCase):
         backend = SimpleNamespace(pump=Mock())
         runtime = {'config': {'mcp': {'feature_pipeline': True}}, 'store': store, 'backend': backend}
         with patch.dict(server._RUNTIME, runtime, clear=True), \
-                patch.object(server, '_require'), \
+                patch.object(server, '_require') as require, \
                 patch.object(server, '_model_identity', return_value={'model': 'glacier'}):
             async def submit():
                 return await asyncio.wait_for(server.elucidate_spectra(**payload), timeout=10)
             receipt = asyncio.run(submit())
         self.assertEqual([row['feature_id'] for row in receipt['accepted']], ['one', 'two'])
+        require.assert_called_once_with('search_pubchem_formulas', model='glacier', fresh_predictions=False)
         backend.pump.assert_called_once_with()
         for accepted in receipt['accepted']:
             job = accepted['job_id']
             self.assertEqual(store.status(job)['state'], 'queued')
-            self.assertEqual(store.request(job)['task'], 'elucidate_feature')
+            request = store.request(job)
+            self.assertEqual(request['task'], 'elucidate_feature')
+            self.assertFalse(request['params'].get('fresh_predictions', False))
             self.assertEqual((store.path(job) / 'spectrum.ms').read_text(), SPECTRUM)
 
 

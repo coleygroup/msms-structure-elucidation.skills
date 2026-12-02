@@ -1,3 +1,4 @@
+import io
 import json
 import sys
 import tempfile
@@ -68,7 +69,7 @@ class WorkflowTests(unittest.TestCase):
                     'atlas_ev': 20.0, 'delta_ev': 0.0}],
                 'predicted_spectra': {'20': [[50.0, 12.0]]}}
             args = SimpleNamespace(input=str(spec), output_dir=str(root / 'output'), formula='CH4',
-                ms_pred_python='python', atlas_mgf=str(mgf), atlas_url='https://example.test',
+                ms_pred_python='python', atlas_mgf=str(mgf), atlas_url='https://example.test', model='iceberg',
                 top_k=10, no_report=False, collision_unit='eV')
             def fake_worker(_, action, **kw):
                 if action == 'atlas-info':
@@ -92,7 +93,7 @@ class WorkflowTests(unittest.TestCase):
         args = dict(input=str(spec), output_dir=str(root / 'output'), formula=None, ms_pred_python='python',
                     atlas_mgf=str(mgf), atlas_url='https://example.test', top_k=10, no_report=True,
                     collision_unit='eV', ms1_ppm=None, ms2_ppm=None, formula_elements='CHNOPS',
-                    no_pubchem=False, pubchem_fallback=True)
+                    no_pubchem=False, pubchem_fallback=True, model='iceberg')
         args.update(extra)
         return SimpleNamespace(**args)
 
@@ -261,6 +262,71 @@ class WorkflowTests(unittest.TestCase):
                     download_mgf('C2H6O', '[M+H]+', Path(tmp) / 'atlas.mgf')
             self.assertFalse((Path(tmp) / 'atlas.mgf').exists())
 
+    def test_glacier_atlas_ranks_compatible_spectra_without_local_prediction(self):
+        from msms_structure_elucidation import preparation
+        mgf = b'BEGIN IONS\nDESCRIPTION=GLACIER prediction\nADDUCT=[M+H]+\nEND IONS\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            args = self._run_args(root, model='glacier', formula='CH4', atlas_only=True, atlas_mgf=None,
+                                  prepare_only=True)
+            cached_iceberg = root / 'output' / 'atlas' / 'CH4_[M+H]+.mgf'
+            cached_iceberg.parent.mkdir(parents=True)
+            cached_iceberg.write_bytes(b'BEGIN IONS\nDESCRIPTION=ICEBERG prediction\nEND IONS\n')
+            with patch('msms_structure_elucidation.atlas.urlopen', return_value=io.BytesIO(mgf)) as fetch, \
+                    patch.object(cli, 'worker', return_value={'library_structures': 2, 'missing_energies_ev': [20]}):
+                cli.run(args)
+            self.assertIn('model=glacier', fetch.call_args.args[0])
+            prepared = root / 'output' / 'prepared.json'
+            saved = json.loads(prepared.read_text())
+            self.assertEqual(saved['requests'], [])
+            self.assertEqual(Path(saved['atlas_requests'][0]['mgf']).read_bytes(), mgf)
+            self.assertNotEqual(cached_iceberg.read_bytes(), mgf)
+            candidate = {'smiles': 'C', 'formula': 'CH4', 'entropy_similarity': 0.7, 'explained_intensity': 0.7,
+                         'matched_peaks': [], 'energy_alignment': [{'atlas_key': '20'}],
+                         'predicted_spectra': {'20': [[15.0, 1.0]]}}
+            with patch.object(cli, 'worker', return_value={'candidates': [candidate], 'scored_structures': 1}) as rank, \
+                    patch('msms_structure_elucidation.visualize.write_structure_cache'):
+                result = preparation.score(prepared, 'python')
+            self.assertEqual(rank.call_args.args, ('python', 'rank'))
+            self.assertIn('GLACIER', result['candidates'][0]['source'])
+            self.assertEqual(result['formula_results'][0]['missing_energies_ev'], [20])
+            self.assertEqual(result['scored_structures'], 1)
+
+    def test_glacier_download_rejects_an_iceberg_response(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'atlas.mgf'
+            response = io.BytesIO(b'BEGIN IONS\nDESCRIPTION=ICEBERG prediction\nEND IONS\n')
+            with patch('msms_structure_elucidation.atlas.urlopen', return_value=response):
+                with self.assertRaisesRegex(RuntimeError, 'Unexpected MGF model marker for GLACIER'):
+                    download_mgf('C2H6O', '[M+H]+', target, model='glacier')
+            self.assertFalse(target.exists())
+
+    def test_glacier_formula_search_prefers_atlas_and_falls_back_at_missing_energy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = self._run_args(root, model=None, formula='CH4', atlas_mgf=None)
+            mgf = root / 'glacier.mgf'
+            mgf.write_text('BEGIN IONS\nDESCRIPTION=GLACIER prediction\nADDUCT=[M+H]+\nEND IONS\n')
+            for missing in ([], [20]):
+                with self.subTest(missing=missing):
+                    coverage = {'library_structures': 1, 'missing_energies_ev': missing, 'smiles': ['C']}
+                    candidate = {'smiles': 'C', 'formula': 'CH4', 'entropy_similarity': 0.9, 'explained_intensity': 0.8,
+                                 'matched_peaks': [], 'energy_alignment': [{'atlas_key': '20'}],
+                                 'predicted_spectra': {'20': [[15.0, 1.0]]}}
+                    ranked = {'candidates': [candidate], 'scored_structures': 1}
+                    with patch.object(cli, 'download_mgf', return_value=mgf) as download, \
+                            patch.object(cli, 'worker', side_effect=[coverage, ranked] if not missing else [coverage]), \
+                            patch.object(cli, '_simulate_shards', return_value=([candidate], 1)) as simulate:
+                        cli.run(args)
+                    self.assertEqual(download.call_args.kwargs['model'], 'glacier')
+                    row = json.loads((root / 'output/retrieval.json').read_text())['formula_results'][0]
+                    if missing:
+                        self.assertEqual(simulate.call_args.args[6]['model'], 'glacier')
+                        self.assertEqual(row['prediction_source'], 'local GLACIER')
+                    else:
+                        simulate.assert_not_called()
+                        self.assertEqual(row['prediction_source'], 'public GLACIER PubChem atlas (beta)')
+
     def test_reject_invalid_peak(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'bad.ms'
@@ -381,7 +447,7 @@ class WorkflowTests(unittest.TestCase):
                 raise AssertionError(action)
             args = SimpleNamespace(input=str(spec), collision_unit='eV', output_dir=str(root / 'out'),
                 formula=None, formulas_file=None, ms_pred_python='python', atlas_mgf=None,
-                atlas_url=None, top_k=10, no_report=True)
+                atlas_url=None, top_k=10, no_report=True, model='iceberg')
             with patch.object(cli, 'worker', side_effect=fake_worker), patch.object(cli, 'download_mgf', return_value=mgf):
                 self.assertEqual(cli.run(args), 0)
             result = json.loads((root / 'out/retrieval.json').read_text())
@@ -405,7 +471,7 @@ class WorkflowTests(unittest.TestCase):
                           'explained_intensity': 0.7, 'matched_peaks': [], 'energy_alignment': [], 'predicted_spectra': {}}]
             args = SimpleNamespace(input=str(spec), collision_unit='eV', output_dir=str(root / 'out'),
                 formula=None, formulas_file=None, ms_pred_python='python', atlas_mgf=None,
-                atlas_url=None, top_k=10, no_report=True)
+                atlas_url=None, top_k=10, no_report=True, model='iceberg')
             with patch.object(cli, 'worker', side_effect=fake_worker), patch.object(cli, 'download_mgf', return_value=mgf), \
                     patch.object(cli, '_simulate_shards', return_value=(simulated, 2)) as shards:
                 self.assertEqual(cli.run(args), 0)
@@ -422,7 +488,7 @@ class WorkflowTests(unittest.TestCase):
             mgf = root / 'atlas.mgf'; mgf.write_text('BEGIN IONS\nEND IONS\n')
             args = SimpleNamespace(input=str(spec), collision_unit='eV', output_dir=str(root / 'out'),
                 formula='C2H4', formulas_file=None, ms_pred_python='python', atlas_mgf=str(mgf),
-                atlas_url=None, top_k=10, no_report=True)
+                atlas_url=None, top_k=10, no_report=True, model='iceberg')
             with patch.object(cli, 'worker', return_value={'library_structures': 1,
                     'missing_energies_ev': [20], 'smiles': ['C']}):
                 with self.assertRaisesRegex(RuntimeError, 'ms-pred checkout'):
@@ -437,7 +503,7 @@ class WorkflowTests(unittest.TestCase):
             spec = root / 'query.ms'; spec.write_text('>parentmass 100\n>ionization [M+H]+\n>collision 20 eV\n50 10\n')
             args = SimpleNamespace(input=str(spec), collision_unit='eV', output_dir=str(root / 'out'),
                 formula='C2H4', formulas_file=None, ms_pred_python='python', atlas_mgf=None,
-                atlas_url=None, top_k=10, no_report=True)
+                atlas_url=None, top_k=10, no_report=True, model='iceberg')
             with patch.object(cli, 'download_mgf', side_effect=AtlasNoEntry('no public entry')):
                 self.assertEqual(cli.run(args), 0)
             result = json.loads((root / 'out/retrieval.json').read_text())

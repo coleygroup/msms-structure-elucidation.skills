@@ -9,13 +9,15 @@ import sys
 import tempfile
 from pathlib import Path
 
+from msms_structure_elucidation.spectrum import is_gc_instrument, model_instrument
+
 
 def prepare(arguments: dict, work_dir: Path) -> Path:
     """Normalize molecule identities and energies without allocating a GPU or loading weights."""
     from ms_pred import common
     rows = []
     seen = set()
-    instrument = common.normalize_instrument(arguments.get('instrument'))
+    instrument = model_instrument(arguments.get('instrument'))
     adduct = arguments['adduct']
     for smiles in arguments['smiles']:
         smiles = common.rm_stereo(smiles)
@@ -24,7 +26,7 @@ def prepare(arguments: dict, work_dir: Path) -> Path:
             continue
         seen.add(key)
         precursor = common.mass_from_smi(smiles) + common.ion2mass[adduct]
-        energies = [common.nce_to_ev(e, precursor) if arguments['nce'] and not common.is_gc_instrument(instrument)
+        energies = [common.nce_to_ev(e, precursor) if arguments['nce'] and not is_gc_instrument(instrument)
                     else e for e in arguments['energies']]
         rows.append({'spec': 'msms_prediction', 'smiles': smiles, 'ionization': adduct,
                      'instrument': instrument, 'inchikey': key, 'precursor': precursor,

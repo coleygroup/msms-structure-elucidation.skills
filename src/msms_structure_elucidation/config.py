@@ -10,6 +10,7 @@ from pathlib import Path
 
 REPO_CONFIG = Path(__file__).resolve().parents[2] / 'configs/default.yaml'
 DEFAULT_CONFIG = REPO_CONFIG if REPO_CONFIG.is_file() else Path(__file__).with_name('default.yaml')
+DEFAULT_MODEL = 'glacier'
 # Host-specific overrides written by `setup`; kept out of Git.
 LOCAL_CONFIG = Path(os.environ.get('MSMS_LOCAL_CONFIG') or (REPO_CONFIG.with_name('local.yaml')
     if REPO_CONFIG.is_file() else Path.cwd() / 'configs/local.yaml')).expanduser().resolve()

@@ -1,14 +1,16 @@
 ---
 name: msms-atlas-retrieval
-description: Retrieve candidate structures for an experimental MS/MS spectrum from the public ICEBERG PubChem atlas. Use for formula-based or mass-based atlas searches; route direct model prediction and fingerprint comparison to their respective skills.
+description: Search or download precomputed GLACIER or ICEBERG MS/MS spectra from the public PubChem atlas. Use for experimental spectrum matching by formula or precursor mass, or lookup by compound identifier.
 ---
 # Public PubChem atlas retrieval
 
-Use this skill to match experimental MS/MS spectra against the public ICEBERG PubChem atlas. For spectra predicted directly with GLACIER or ICEBERG, use `msms-predict`; for molecular fingerprint prediction or comparison, use `msms-mist-fingerprint` or `msms-fingerprint-compare`. The direct mass-only PubChem option below searches PubChem and predicts its candidates rather than retrieving stored atlas spectra.
+GLACIER and ICEBERG both provide public atlases of predicted MS/MS spectra for PubChem structures, excluding exact matches to NIST library structures. Use GLACIER by default and select ICEBERG when requested. Prefer stored spectra when they cover the required adduct and collision energies. Ranking then runs on CPU without GPU inference.
 
-Read [saved pipeline answers](../../../docs/pipeline-preferences.md) and reuse the collision-energy unit, search route and intended model when their scope/context matches. Ask only for missing or conflicting choices and save the answers. For model-backed work, confirm the exact checkpoint paths with `msms-setup`. With MCP connected, call `server_info` first and use its tools.
+Use this skill to retrieve precomputed spectra or match experimental spectra against the public PubChem atlas. For fresh spectra, use `msms-predict`. For molecular fingerprint prediction or comparison, use `msms-mist-fingerprint` or `msms-fingerprint-compare`.
 
-For an analysis without a supplied formula, follow [formula search](../../../docs/formula-search.md). Recommend BUDDY’s top three and reuse a matching user choice or ask once between that and mass filtering. For a single unknown with MCP, use `infer_formulas` after BUDDY is selected; with GLACIER, pass the selected hypotheses to `search_pubchem_formulas`. Use `search_pubchem_mass` only for the selected mass-filtering route. Keep the choice and its input context in the local preferences. For multiple unknowns, first generate a saved queue with written code and submit it through `elucidate_spectra`, following [batch queue execution](../../../docs/mcp-execution.md#batch-queue-execution). Workers own formula/candidate/atlas preparation, missing GPU predictions and independent ranking; the agent monitors and reviews results rather than dispatching these stages for each unknown.
+Read [saved pipeline answers](../../../docs/pipeline-preferences.md) and reuse the collision-energy unit, search route and intended model when their scope/context matches. Ask only for missing or conflicting choices and save the answers. For fresh prediction, confirm the exact checkpoint paths with `msms-setup`. With MCP connected, call `server_info` first and use its tools.
+
+For an analysis without a supplied formula, follow [formula search](../../../docs/formula-search.md). Recommend BUDDY’s top three and reuse a matching user choice or ask once between that and mass filtering. For a single unknown with MCP, use `infer_formulas` after BUDDY is selected. Use `retrieve_atlas` or `search_pubchem_formulas` for atlas-first formula searches, and `search_pubchem_mass` for direct PubChem mass search with prediction. Keep the choice and its input context in the local preferences. For multiple unknowns, submit a saved queue through `elucidate_spectra` using [batch queue execution](../../../docs/mcp-execution.md#batch-queue-execution).
 
 ## Monitor progress and review early
 
@@ -16,28 +18,30 @@ Keep monitoring queued/running retrieval and prediction jobs, including detached
 
 ## Choose the spectrum source
 
-For **ICEBERG**, prefer suitable public atlas spectra. The atlas contains predictions for PubChem structures generated with **ICEBERG 2.1 trained on NIST'23**. This describes the prediction model's training data; licensed NIST structures are excluded from the public candidate library. Use local ICEBERG predictions when the atlas lacks the required structure, adduct or collision energies, or when the user explicitly requests fresh predictions throughout.
+Use the confirmed model and checkpoint for gaps in coverage or explicit requests for fresh predictions. The ICEBERG atlas was generated with ICEBERG 2.1 trained on NIST'23. If a ranking combines atlas and local predictions with different or unverified weights, identify each source and explain that the scores may differ in comparability.
 
-A different local ICEBERG checkpoint may produce different predictions. Mixing those predictions with atlas spectra may affect ranking comparability; do not assume either equivalence or incompatibility without evidence. When the local checkpoint differs, or matching weights have not been verified, tell the user briefly:
+## Atlas lookup and retrieval
 
-> The atlas uses ICEBERG 2.1 trained on NIST'23. Local predictions use your selected checkpoint, which may differ from the atlas weights. Atlas spectra are preferred where suitable; each local prediction is labelled with its checkpoint.
+For a compound name, PubChem CID, SMILES or InChIKey, open **Explore the atlas** and select the adduct. Use **Download .ms** for a compound's spectra, **Download predicted spectra** for a formula MGF, or **Query spectra → Mass ± ppm** to search the stored library by precursor or neutral mass. [GLACIER WebUI](https://iceberg-ms.mit.edu/?model=glacier) · [ICEBERG WebUI](https://iceberg-ms.mit.edu/)
 
-For **GLACIER**, predict every candidate with the confirmed GLACIER weights; no open GLACIER atlas is available. Use `predict_and_score_candidates` for an explicit candidate list, or `search_pubchem_mass` for direct mass search.
-
-## Atlas retrieval
-
-Inspect supplied raw/mzML acquisition metadata first and reuse verified settings for the same inputs, following [collision-energy handling](../../../docs/collision-energy.md). Ask and save the answer only when metadata cannot resolve the energies or NCE/eV unit; do not infer the unit from file headers or numeric values. After NCE is confirmed:
+For a formula MGF from the GLACIER atlas:
 
 ```bash
-msms-structure-elucidation run --input sample.ms --collision-unit NCE \
-  --formula C12H21NO5 --output-dir results/sample
+curl --fail --location --get 'https://iceberg-ms.mit.edu/download_mgf' \
+  --data-urlencode 'formula=C2H6O' --data-urlencode 'adduct=[M+H]+' \
+  --data-urlencode 'model=glacier' --output C2H6O.glacier.mgf
 ```
 
-Use `--collision-unit eV` for confirmed absolute eV. Supply `--formula` or `--formulas-file` when formulas are known. Otherwise follow [formula search](../../../docs/formula-search.md): recommend BUDDY’s top three formulas and ask once whether to use them or PubChem mass filtering, unless the user already selected a route for this context. The default CLI searches up to three BUDDY/MSBuddy hypotheses. If none are returned, ask before switching to mass filtering; do not silently change the selected route. Instrument defaults are Q-TOF 10/20 ppm and Orbitrap 5/10 ppm for precursor/fragments; override with `--ms1-ppm` and `--ms2-ppm`.
+To rank an experimental `.ms` file, pass the verified collision unit and the formula if known. Inspect raw/mzML acquisition metadata for the unit and energy settings first. Follow the [collision-energy procedure](../../../docs/collision-energy.md) and [formula search](../../../docs/formula-search.md).
 
-The local atlas workflow collects candidate formulas, downloads one MGF per formula through `https://iceberg-ms.mit.edu/download_mgf`, then ranks the structures across those files. `--atlas-mgf` supplies a local MGF for a single formula. The [atlas WebUI](https://github.com/rogerwwww/iceberg-atlas-webui#spectrum-retrieval) also offers **Mass ± ppm** retrieval without a supplied formula: it searches the existing atlas's formula/mass index and ranks stored spectra across the matched formulas. This is a separate interface from the local formula-by-formula download workflow.
+```bash
+msms-structure-elucidation run --input sample.ms --collision-unit eV \
+  --formula C2H6O --output-dir results/sample
+```
 
-Match the experimental adduct and every supplied collision energy. NCE is converted to eV; experimental and atlas energies are paired only at equal rounded integer eV. If any required energy is absent, the CLI predicts every atlas structure for that formula at all supplied energies with local ICEBERG. It also predicts every structure for an adduct absent from the public download. Never rank spectra of a different adduct or substitute off-energy atlas spectra. Provide the confirmed ICEBERG checkpoints and ms-pred checkout in `configs/local.yaml` or via CLI, and include the checkpoint note above when appropriate.
+Add `--model iceberg` for the ICEBERG workflow. Use `--formulas-file` for several formulas, or `--atlas-mgf` with an offline export from the selected model for one formula. With MCP, call `retrieve_atlas` with `formula` or `formulas`, and set `model="iceberg"` for ICEBERG. For a batch, submit the arguments saved by `prepare_queue.py` to `elucidate_spectra`. Use `--atlas-only` or `atlas_only=true` for stored spectra only. Use `--fresh-predictions` or `search_pubchem_formulas(fresh_predictions=true, ...)` for fresh prediction throughout.
+
+Match the verified adduct and all required energies at equal rounded integer eV. For stepped acquisition, require every component and score the composite once. When a formula MGF has structures but lacks a required condition, predict that pool at all verified energies with the same model. GLACIER can look up PubChem candidates for a formula and adduct without an atlas entry. For ICEBERG, report a missing entry and offer the existing PubChem prediction route. Report coverage gaps, the number of structures scored, and any checkpoint needed for fallback.
 
 ## Direct mass-only PubChem prediction
 

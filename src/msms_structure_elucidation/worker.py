@@ -13,6 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from msms_structure_elucidation.pubchem import has_negatively_charged_carbon
+from msms_structure_elucidation.spectrum import is_gc_instrument, model_instrument
 
 _MSBUDDY_LOCK = threading.Lock()
 
@@ -693,14 +694,14 @@ def _model_predictions(smiles, energies, nce, adduct, model, checkpoint, gen_che
     import numpy as np
     root = cache.cache_root(prediction_cache)
     checkpoints = [checkpoint] if model == 'glacier' else [gen_checkpoint, inten_checkpoint]
-    instrument = common.normalize_instrument(instrument)
+    instrument = model_instrument(instrument)
     identity = cache.model_identity(model, checkpoints, Path(ms_pred.__file__).parent, root,
                                     adduct, instrument, runtime.get('sparse_k', 100))
     identity['adapter_sha256'] = cache.adapter_fingerprint(Path(__file__))
     groups = defaultdict(list)
     for smi in dict.fromkeys(common.rm_stereo(s) for s in smiles):
         precursor = common.mass_from_smi(smi) + common.ion2mass[adduct]
-        ev = [common.nce_to_ev(e, precursor) if nce and not common.is_gc_instrument(instrument) else e
+        ev = [common.nce_to_ev(e, precursor) if nce and not is_gc_instrument(instrument) else e
               for e in energies]
         groups[tuple(sorted({int(round(float(e))) for e in ev}))].append(smi)
     def produce(molecules, ev):

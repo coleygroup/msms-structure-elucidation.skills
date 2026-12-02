@@ -6,14 +6,16 @@ description: Predict MS/MS spectra and fragment assignments from SMILES with GLA
 
 Use this skill to predict spectra and fragments for known candidate SMILES. Read [saved pipeline answers](../../../docs/pipeline-preferences.md) for the model, exact weights, adduct, instrument, collision energies and NCE/eV unit. Reuse confirmations within their recorded scope/context; ask only for missing or conflicting details and save the answers. Use `msms-setup` to configure the model host and interpreter; either model is sufficient.
 
-| Model | Required weights | Prediction route |
-|---|---|---|
-| GLACIER | One joint-model checkpoint | Predict every candidate; no open GLACIER atlas is available. |
-| ICEBERG | Generator and intensity checkpoints | Prefer suitable atlas spectra; predict missing spectra or all candidates when direct predictions are requested. |
+For most PubChem searches, check the selected model’s atlas first. Both atlases cover PubChem structures with exact NIST library matches excluded. Matching stored spectra saves GPU inference. [Atlas retrieval](../msms-atlas-retrieval/SKILL.md)
+
+| Model | Weights for fresh prediction |
+|---|---|
+| GLACIER | One joint-model checkpoint |
+| ICEBERG | Generator and intensity checkpoints |
 
 Set `models.simulator.iceberg.gpu_workers_per_gpu` for ICEBERG or `models.simulator.glacier.gpu_workers_per_gpu: 1` for GLACIER. The local backend selects physical GPU IDs with `mcp.gpu_devices`; Slurm and Kubernetes request GPU counts with `mcp.slurm.gpus` and `mcp.kubernetes.gpus`. `mcp.max_concurrent_jobs` bounds simultaneous GPU jobs. Each job receives its allocated devices. Standalone scripts use `models.simulator.cuda_devices` or `--cuda-devices`.
 
-The public atlas uses ICEBERG 2.1 trained on NIST'23. If local ICEBERG weights differ or matching weights have not been verified, tell the user that combining their predictions may affect ranking comparability, prefer suitable atlas spectra, and identify the local checkpoint. Use `msms-atlas-retrieval` to rank experimental spectra through the atlas or a mass-only PubChem search, and `msms-structure-proposal` for proposed candidates.
+The public ICEBERG atlas uses ICEBERG 2.1 trained on NIST'23. If local ICEBERG weights differ or matching weights have not been verified, tell the user that combining their predictions may affect ranking comparability, prefer suitable atlas spectra, and identify the local checkpoint. Use `msms-atlas-retrieval` to rank experimental spectra through the atlas or a mass-only PubChem search, and `msms-structure-proposal` for proposed candidates.
 
 ## Collision-energy handling
 
@@ -66,7 +68,7 @@ Inspect `server_info.cpu_workload` when tuning independent feature-job concurren
 
 Accept the experimental `.ms` spectrum, a target neutral formula, a JSON array of candidate SMILES, and the reference candidates to compare. Reuse confirmed collision units, adduct, instrument, model and exact weights. Validate SMILES/formulas and deduplicate connectivity, retaining proposal origins and rejected-input reasons. Keep separate formula hypotheses in separate scoring groups.
 
-With MCP connected, call `server_info` first, then `predict_and_score_candidates` with the complete comparison pool, experimental spectrum, explicit `formula`, confirmed `collision_unit`, `instrument` and `model`. Set `top_k` high enough to retain the candidates needed for comparison and check the scored count. For GLACIER or a request for fresh predictions throughout, score the whole pool with the selected model and weights. CLI `review` retains existing scores and can reuse ICEBERG atlas entries even with `--model glacier`, so it does not provide a uniform GLACIER rescore.
+With MCP connected, call `server_info` first, then `predict_and_score_candidates` with the complete comparison pool, experimental spectrum, explicit `formula`, confirmed `collision_unit`, `instrument` and `model`. Set `top_k` high enough to retain the candidates needed for comparison and check the scored count. For GLACIER or a request for fresh predictions throughout, score the whole pool with the selected model and weights. CLI `review` retains existing scores and can reuse entries from the atlas used for retrieval, so it does not provide a uniform GLACIER rescore.
 
 For the ICEBERG route, prefer suitable atlas spectra under the checkpoint/provenance policy above. Without MCP, extend an existing result with validated candidate SMILES using:
 

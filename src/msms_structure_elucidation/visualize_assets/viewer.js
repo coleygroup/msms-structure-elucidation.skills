@@ -12,7 +12,14 @@ const OUTCOME = { atlas: 'ICEBERG Atlas', model: 'Model prediction', 'no-energy-
   'not-in-atlas': 'Not in ICEBERG Atlas', 'atlas-failed': 'Atlas retrieval failed', 'no-formula': 'No formula',
   'no-pubchem-formula': 'No PubChem formula', 'no-candidates': 'No comparable candidates',
   'blocked-model-assets': 'Model assets missing' };
-const outcomeLabel = r => (r.outcome === 'model' ? `${r.top_model || 'Model'} prediction` : OUTCOME[r.outcome]);
+const atlasName = (model, source = '') => model === 'glacier' || String(source).startsWith('public GLACIER')
+  ? 'GLACIER Atlas' : 'ICEBERG Atlas';
+const outcomeLabel = r => {
+  if (r.outcome === 'model') return `${r.top_model || 'Model'} prediction`;
+  if (r.outcome === 'atlas') return atlasName(r.atlas_model, r.top_source);
+  if (r.outcome === 'not-in-atlas') return `Not in ${atlasName(r.atlas_model)}`;
+  return OUTCOME[r.outcome];
+};
 const modelLabel = c => (String(c.source).startsWith('public') ? null : `${c.model_name || c.source}${c.model_version ? ' ' + c.model_version : ''}`);
 const DECISION = { keep: 'Kept', uncertain: 'Uncertain', reject: 'Rejected' };
 const ICON = { keep: '✓', uncertain: '?', reject: '✕' };
@@ -425,8 +432,11 @@ function renderEmpty() {
     'no-energy-pair': `The ICEBERG Atlas has ${res.library_structures} structures for ${fhtml(res.formula)}, but an exact rounded-eV energy is missing. Rerun retrieval with an ms-pred checkout and ICEBERG checkpoints to predict every atlas structure at all supplied energies.`,
     'atlas-failed': 'Retrieval did not complete (download, ranking or model error). Check the error in retrieval.json and rerun retrieval for this unknown.',
     'no-candidates': 'Atlas or model predictions were available but none could be compared with this spectrum. Check the formula results below.',
-    'blocked-model-assets': 'The ICEBERG Atlas lacks an exact collision energy for this formula, so every atlas structure must be predicted with local ICEBERG, but the ms-pred checkout or checkpoints were not available. Set <code>--ms-pred-dir</code> and the ICEBERG checkpoints (or <code>configs/default.yaml</code>) and rerun retrieval.',
+    'blocked-model-assets': 'The selected prediction model needs an ms-pred checkout and checkpoints to complete this search. Check the missing assets in the formula results and rerun retrieval after configuring them.',
   }[r.outcome] || 'No ranked candidates are available.';
+  if (res.atlas_only && r.outcome === 'not-in-atlas') {
+    why = `No ${atlasName(res.atlas_model)} entry matched the searched formulas and adduct.`;
+  }
   if (res.search_mode === 'pubchem-mass' && r.outcome !== 'needs-adduct') {
     why = res.status === 'no_candidates'
       ? 'No eligible PubChem structures matched the selected mass window and filters.'
@@ -476,7 +486,7 @@ function renderEnergy() {
   const c = cand(), sel = $('energy');
   const align = c ? c.energy_alignment || [] : experimentalPairs();
   const merged = align.length > 1 ? `<option value="-1">Merged all energies · ${align.map(a => energyLabel(a)).join('/')} ${esc(align[0].input_unit)}${c ? ` ↔ ${[...new Set(align.map(a => fmt(a.model_energies_ev ?? a.model_energy_ev ?? a.atlas_ev, 0)))].join('/')} eV` : ''}</option>` : '';
-  sel.innerHTML = merged + align.map((a, i) => `<option value="${i}">${c ? `${energyLabel(a)} ${esc(a.input_unit)} ↔ ${fmt(a.model_energies_ev ?? a.model_energy_ev ?? a.atlas_ev, 0)} eV ${esc(modelLabel(c) || 'ICEBERG Atlas')}` : experimentalEnergyLabel(a)}</option>`).join('');
+  sel.innerHTML = merged + align.map((a, i) => `<option value="${i}">${c ? `${energyLabel(a)} ${esc(a.input_unit)} ↔ ${fmt(a.model_energies_ev ?? a.model_energy_ev ?? a.atlas_ev, 0)} eV ${esc(modelLabel(c) || atlasName(null, c.source))}` : experimentalEnergyLabel(a)}</option>`).join('');
   sel.value = String(S.pairIdx === -1 && align.length > 1 ? -1 : Math.max(0, Math.min(S.pairIdx, align.length - 1)));
   sel.disabled = align.length < 2;
   $('compare').setAttribute('aria-pressed', String(S.compare != null));
@@ -820,7 +830,7 @@ function renderEvidence() {
       ${(c.ambiguity || []).map(a => `<p class="warn">${esc(a)}</p>`).join('')}
       <p class="sub">Similarity ranks candidates for this spectrum; it is not identification confidence.</p></div>
     <div class="ev-item"><h3>Provenance</h3>
-      <p>${model ? `<b>${esc(modelLabel(c))} prediction</b> at ${esc((c.model_collision_energies_ev || []).join(', '))} eV${c.model_instrument ? ` as ${esc(c.model_instrument)}` : ''}${res.review?.proposal_source === 'pubchem' ? ' for PubChem structures' : res.review?.proposal_source === 'atlas' ? ' for ICEBERG Atlas structures' : ''}` : `<b>ICEBERG Atlas</b> (precomputed ${esc(String(c.source).match(/ICEBERG [\d.]+/)?.[0] || 'ICEBERG')} prediction for a PubChem structure)`}</p>
+      <p>${model ? `<b>${esc(modelLabel(c))} prediction</b> at ${esc((c.model_collision_energies_ev || []).join(', '))} eV${c.model_instrument ? ` as ${esc(c.model_instrument)}` : ''}${res.review?.proposal_source === 'pubchem' ? ' for PubChem structures' : res.review?.proposal_source === 'atlas' ? ` for ${atlasName(res.atlas_model)} structures` : ''}` : `<b>${atlasName(null, c.source)}</b> (${esc(c.source)})`}</p>
       ${model && c.model_checkpoint ? `<p class="sub" title="${esc([].concat(c.model_checkpoint).join('\n'))}">Weights: ${esc(weightsLabel(c.model_checkpoint))}${c.ms_pred_version ? ` · ms-pred ${esc(c.ms_pred_version)}` : ''}</p>` : ''}
       <p>Formula <b>${fhtml(c.formula || res.formula)}</b> <span class="sub">${esc(res.formula_source || '')}</span></p>
       ${c.mass_error_ppm != null ? `<p>Mass error: ${fmt(c.mass_error_ppm, 3)} ppm${c.pubchem_cids?.length ? ` · PubChem CIDs: ${c.pubchem_cids.map(cid => `<a href="https://pubchem.ncbi.nlm.nih.gov/compound/${encodeURIComponent(cid)}" target="_blank" rel="noopener noreferrer">${esc(cid)}</a>`).join(', ')}` : ''}</p>` : ''}

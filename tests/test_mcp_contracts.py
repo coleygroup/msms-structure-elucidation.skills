@@ -206,11 +206,26 @@ class ScoringTests(unittest.TestCase):
 
 
 class RetrievalTests(unittest.TestCase):
+    def test_glacier_atlas_tool_dispatches_selected_formulas(self):
+        from msms_structure_elucidation.mcp import server
+        from unittest.mock import AsyncMock
+
+        with patch.dict(server._RUNTIME, {'config': {}}, clear=True), patch.object(server, '_require') as require, \
+                patch.object(server, '_submit', new_callable=AsyncMock) as submit:
+            asyncio.run(server.retrieve_atlas(None, 'eV', spectrum_ms=SPECTRUM,
+                                             formulas=['C2H6O', 'CH2O2']))
+        require.assert_called_once_with('retrieve_atlas', model='glacier')
+        task, params, *_ = submit.call_args.args
+        self.assertEqual(task, 'retrieve_atlas')
+        self.assertEqual(params['model'], 'glacier')
+        self.assertFalse(params.get('atlas_only', False))
+        self.assertEqual(params['formulas'], ['C2H6O', 'CH2O2'])
+
     def test_atlas_uses_explicit_model_and_saved_config_without_cli_subprocess(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'spectrum.ms').write_text(SPECTRUM)
-            saved = {'_config_path': str(root / 'original.yaml'), 'models': {'simulator': {
+            saved = {'_config_path': str(root / 'original.yaml'), 'mcp': {'prediction_group_size': 32}, 'models': {'simulator': {
                 'model': 'glacier', 'python': sys.executable, 'instrument': 'Orbitrap'}}}
             def run(args):
                 self.assertEqual(args.model, 'iceberg')
@@ -222,7 +237,8 @@ class RetrievalTests(unittest.TestCase):
                 return 0
             with patch.object(cli, 'run', side_effect=run), \
                     patch.object(tasks.subprocess, 'run', side_effect=AssertionError('Spawned the CLI')):
-                result = tasks.retrieve_atlas({'collision_unit': 'eV', 'formula': 'C2H6O'}, root, saved, None, io.StringIO())
+                result = tasks.retrieve_atlas({'collision_unit': 'eV', 'formula': 'C2H6O', 'model': 'iceberg'},
+                                              root, saved, None, io.StringIO())
             self.assertEqual(result['status'], 'ranked')
             with patch.object(cli, 'run', return_value=1), self.assertRaisesRegex(RuntimeError, 'failed'):
                 tasks.retrieve_atlas({'collision_unit': 'eV'}, root, saved, None, io.StringIO())

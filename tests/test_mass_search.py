@@ -188,7 +188,7 @@ class MassWorkflowTests(unittest.TestCase):
                 self.assertTrue((self.root / 'out/pubchem_candidates.json').is_file())
                 self.assertTrue(any('Ignoring' in warning for warning in result['warnings']))
 
-    def test_glacier_formula_guided_search_uses_buddy_and_skips_atlas(self):
+    def test_fresh_glacier_formula_search_uses_buddy_and_skips_atlas(self):
         self.spec.write_text(self.spec.read_text().replace('>formula STALE\n',''))
         groups=self.matches()['formulas'][:3]
         calls=[]
@@ -199,6 +199,7 @@ class MassWorkflowTests(unittest.TestCase):
             return fake(python,action,**kwargs)
         argv=self.argv()
         argv.remove('--mass-only')
+        argv.append('--fresh-predictions')
         by_formula={g['formula']:g for g in groups}
         with patch.object(cli,'worker',side_effect=run), \
              patch.object(pubchem,'candidates_for_formula',side_effect=lambda f,*args:by_formula[f]) as lookup, \
@@ -223,7 +224,7 @@ class MassWorkflowTests(unittest.TestCase):
         def run(python, action, **kwargs):
             if action=='pubchem-formula':return group
             return fake(python,action,**kwargs)
-        argv=self.argv();argv.remove('--mass-only');argv+=['--formula','CH4','--pubchem-formula-map',str(index)]
+        argv=self.argv();argv.remove('--mass-only');argv+=['--fresh-predictions','--formula','CH4','--pubchem-formula-map',str(index)]
         with patch.object(cli,'worker',side_effect=run), \
              patch.object(pubchem,'candidates_for_formula',side_effect=AssertionError('Offline index went online')):
             self.assertEqual(cli.main(argv),0)
@@ -231,6 +232,21 @@ class MassWorkflowTests(unittest.TestCase):
         self.assertFalse(any(action=='validate' for action,_ in calls))
         self.assertEqual(result['formula_results'][0]['candidate_source']['formula_index_sha256'],'a'*64)
         self.assertEqual(result['scored_structures'],1)
+
+    def test_glacier_switches_to_pubchem_candidates_when_atlas_entry_is_missing(self):
+        argv = self.argv()
+        argv.remove('--mass-only')
+        argv += ['--formula', 'CH4']
+        calls = []
+        with patch.object(cli, 'download_mgf', side_effect=cli.AtlasNoEntry('missing atlas formula')), \
+                patch.object(pubchem, 'candidates_for_formula', return_value=self.matches()['formulas'][0]), \
+                patch.object(cli, 'worker', side_effect=self.fake_worker(calls)):
+            self.assertEqual(cli.main(argv), 0)
+        result = self.result()
+        self.assertEqual(result['search_mode'], 'atlas')
+        self.assertEqual(result['formula_results'][0]['reason'], 'atlas_entry_missing')
+        self.assertEqual(result['formula_results'][0]['prediction_source'], 'local GLACIER')
+        self.assertEqual(result['qc']['scored_structures'], 1)
 
     def test_resume_reuses_predictions_but_checkpoint_change_invalidates_them(self):
         calls = []
@@ -464,11 +480,13 @@ class ModelIdentityTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec('mcp'), 'MCP extra is not installed')
 class MassToolSchemaTests(unittest.TestCase):
-    def test_tool_requires_model_tolerance_and_collision_unit(self):
+    def test_tool_requires_tolerance_and_collision_unit_and_accepts_model_override(self):
         from msms_structure_elucidation.mcp import server
         tools = {tool.name: tool for tool in asyncio.run(server.server.list_tools())}
         schema = tools['search_pubchem_mass'].input_schema
-        self.assertTrue({'model', 'ppm', 'collision_unit'} <= set(schema['required']))
+        self.assertTrue({'ppm', 'collision_unit'} <= set(schema['required']))
+        self.assertNotIn('model', schema['required'])
+        self.assertIn('model', schema['properties'])
         self.assertNotIn('formula', schema['properties'])
 
 

@@ -1,4 +1,4 @@
-"""Rank ICEBERG atlas candidates or predict every PubChem mass match for a .ms spectrum."""
+"""Rank PubChem atlas candidates or predict every PubChem mass match for a .ms spectrum."""
 import argparse
 import os
 import subprocess
@@ -14,6 +14,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--formula')
     parser.add_argument('--formulas-file')
     parser.add_argument('--mass-only', action='store_true')
+    parser.add_argument('--atlas-only', action='store_true')
+    parser.add_argument('--fresh-predictions', action='store_true')
     parser.add_argument('--ms1-ppm', type=float)
     parser.add_argument('--formula-elements', default=None)
     parser.add_argument('--model', choices=['iceberg', 'glacier'])
@@ -39,6 +41,10 @@ def main(argv: list[str] | None = None) -> int:
            '--output-dir', str(output.parent), '--top-k', str(args.top_k)]
     if args.mass_only:
         cmd.append('--mass-only')
+    if args.atlas_only:
+        cmd.append('--atlas-only')
+    if args.fresh_predictions:
+        cmd.append('--fresh-predictions')
     for key in ('formula', 'formulas_file', 'ms1_ppm', 'formula_elements', 'model', 'checkpoint',
                 'gen_checkpoint', 'inten_checkpoint', 'atlas_mgf', 'ms_pred_python', 'ms_pred_dir',
                 'config', 'instrument', 'cuda_devices', 'model_batch_size', 'model_cpu_workers',
