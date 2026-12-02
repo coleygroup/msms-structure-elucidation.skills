@@ -106,7 +106,7 @@ def record_request(out: Path, spectrum: Path, formula: str, unit: str,
 
 def publish(out: Path, result: dict, args: argparse.Namespace) -> None:
     """Publish ready.json last so dispatchers only see complete preparation files."""
-    requests = sorted((out / 'preparation').glob('*.json'))
+    requests = [] if result['status'] == 'needs_adduct' else sorted((out / 'preparation').glob('*.json'))
     atlas_requests = [{'formula':row['formula'],'mgf':row['atlas_mgf']}
                       for row in result['formula_results'] if row['status']=='prepared_atlas']
     formulas = {read_json(path)['formula'] for path in requests}
@@ -133,13 +133,14 @@ def score(prepared: Path, python: str) -> dict:
     if saved['requests'] and not result['model_settings'].get('prediction_cache'):
         raise ValueError('Prepared scoring requires a configured shared prediction cache')
     out = prepared.parent
-    data = inspect_ms(Path(result['input']), result['collision_unit'])
+    spectrum = Path(result.get('resolved_input') or result['input'])
+    data = inspect_ms(spectrum, result['collision_unit'])
     candidates = list(result.get('candidates', []))
     previous = os.environ.get('MSMS_PREDICTION_CACHE_ONLY')
     os.environ['MSMS_PREDICTION_CACHE_ONLY'] = '1'
     try:
         for request in saved.get('atlas_requests', []):
-            ranked = cli.worker(python, 'rank', spectrum=Path(result['input']), mgf=Path(request['mgf']),
+            ranked = cli.worker(python, 'rank', spectrum=spectrum, mgf=Path(request['mgf']),
                 formula=request['formula'], top_k=saved['top_k'], experimental_unit=result['collision_unit'])
             candidates.extend(ranked['candidates'])
             record = next(row for row in result['formula_results'] if row['formula']==request['formula'])
@@ -149,7 +150,7 @@ def score(prepared: Path, python: str) -> dict:
             request = read_json(Path(path))
             formula = request['formula']
             record = next(row for row in result['formula_results'] if row['formula'] == formula)
-            rows, count = cli._simulate_shards(python, Path(result['input']), None, formula,
+            rows, count = cli._simulate_shards(python, spectrum, None, formula,
                 result['collision_unit'], out, result['model_settings'], result['instrument'],
                 saved['shard_size'], saved['top_k'], request['smiles'])
             if record.get('candidate_manifest'):
@@ -168,7 +169,7 @@ def score(prepared: Path, python: str) -> dict:
     if result['status'] == 'prepared':
         result['status'] = 'running'
     result['scored_structures'] = sum(row.get('scored_structures',0) for row in result['formula_results'])
-    result['prediction_complete'] = True
+    result['prediction_complete'] = result['status'] != 'needs_adduct'
     cli._finalize_result(result, data, candidates, None, result['search_mode'] == 'pubchem-mass',
         result['search_mode'] == 'pubchem-formulas', [], {}, saved['top_k'], out)
     cli._save(result, out, saved['no_report'])

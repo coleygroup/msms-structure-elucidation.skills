@@ -287,7 +287,7 @@ def client_result(result: dict, top_k: int | None = None, max_exp_peaks: int | N
             'explained_intensity', 'energy_alignment', 'matched_peaks', 'review_key', 'rank', 'ambiguity',
             'model_collision_energies_ev', 'model_instrument', 'model_name', 'model_version',
             'ms_pred_version', 'model_checkpoint', 'pubchem_cids', 'pubchem_inchikeys', 'pubchem_smiles',
-            'mass_error_ppm', 'monoisotopic_mass')
+            'mass_error_ppm', 'monoisotopic_mass', 'peak_evidence')
     candidates = []
     for candidate in result['candidates'][:top_k]:
         ces = [a.get('prediction_key') or a['atlas_key'] for a in candidate.get('energy_alignment', [])]
@@ -304,7 +304,7 @@ def client_result(result: dict, top_k: int | None = None, max_exp_peaks: int | N
         for ce, peaks in result['spectra'].items():
             top = set(map(tuple, sorted(peaks, key=lambda p: -p[1])[:max_exp_peaks]))
             spectra[ce] = [p for p in peaks if tuple(p) in top or (ce, round(float(p[0]), 5)) in matched]
-    fields = ('input', 'parentmass', 'adduct', 'peaks', 'formula', 'formula_source', 'formula_hypotheses',
+    fields = ('input', 'parentmass', 'adduct', 'adduct_source', 'peaks', 'formula', 'formula_source', 'formula_hypotheses',
               'collision_unit', 'energy_mapping', 'acquisition_mode', 'stepped_collision',
               'warnings', 'library_structures', 'review_evidence', 'review',
               'next_step', 'status', 'formula_results', 'instrument', 'mass_tolerance',
@@ -334,6 +334,7 @@ def _outcome(result: dict) -> str:
     step, status = result.get('next_step'), result.get('status')
     if status:
         return {'needs_formula': 'no-pubchem-formula' if step == 'review-frigid' else 'no-formula',
+                'needs_adduct': 'needs-adduct',
                 'no_atlas_coverage': 'not-in-atlas', 'no_candidates': 'no-candidates',
                 'blocked_model_assets': 'blocked-model-assets'}.get(status, 'atlas-failed')
     if not result.get('formula'):

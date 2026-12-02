@@ -192,6 +192,19 @@ def predict_and_score_candidates(params: dict, job_dir: Path, config: dict, devi
     if data.get('acquisition_mode') == 'stepped':
         observed.update(acquisition_mode='stepped', stepped_collision=data['stepped_collision'])
     formula = params.get('formula') or data['metadata'].get('formula')
+    if not data['adduct']:
+        from msms_structure_elucidation.spectrum import adduct_hypothesis, mass_tolerance, with_adduct
+        from msms_structure_elucidation.worker import formula_candidates
+        tolerance = mass_tolerance(_instrument(params, data['metadata'], config))
+        hypotheses = formula_candidates(str(path), params['collision_unit'],
+            ms1_ppm=tolerance['ms1_ppm'], ms2_ppm=tolerance['ms2_ppm'], config_path=str(job_dir / 'config.json'))
+        adduct = adduct_hypothesis(hypotheses, [formula] if formula else None)
+        observed['adduct_hypotheses'] = hypotheses
+        if not adduct:
+            return {**observed, 'status': 'needs_adduct', 'next_step': 'provide-adduct',
+                    'formula': formula, 'candidates': [], 'rejected': []}
+        path = with_adduct(path, job_dir / 'buddy_resolved_spectrum.ms', adduct)
+        observed.update(adduct=adduct, adduct_source='BUDDY', resolved_input=str(path))
     if formula:
         listing = job_dir / 'proposed.json'
         listing.write_text(json.dumps(smiles))
@@ -268,7 +281,7 @@ def _candidate_search(params: dict, job_dir: Path, config: dict, devices: str | 
 
 def infer_formulas(params: dict, job_dir: Path, config: dict, devices: str | None, log) -> dict:
     """Return BUDDY's top three hypotheses without candidate retrieval or spectral prediction."""
-    from msms_structure_elucidation.spectrum import mass_tolerance
+    from msms_structure_elucidation.spectrum import adduct_hypothesis, mass_tolerance
     path = _spectrum(params, job_dir)
     data = inspect_ms(path, params['collision_unit'])
     instrument = params.get('instrument') or data['metadata'].get('instrumentation')
@@ -277,13 +290,27 @@ def infer_formulas(params: dict, job_dir: Path, config: dict, devices: str | Non
         if params.get(key) is not None:
             tolerance[key] = params[key]
     hypotheses = cli.worker(_ms_pred_python(config), 'formula', spectrum=path,
-        experimental_unit=params['collision_unit'], ms1_ppm=tolerance['ms1_ppm'], ms2_ppm=tolerance['ms2_ppm'])
-    return {'input': str(path), 'formula_hypotheses': hypotheses[:3], 'mass_tolerance': tolerance,
-            'status': 'ranked' if hypotheses else 'needs_formula'}
+        experimental_unit=params['collision_unit'], ms1_ppm=tolerance['ms1_ppm'], ms2_ppm=tolerance['ms2_ppm'],
+        config_path=job_dir / 'config.json', ms_pred_dir=asset(_section(config, 'simulator').get('ms_pred_src'), config))
+    formula = data['metadata'].get('formula')
+    applicable = [row for row in hypotheses if not formula or row['formula'] == formula]
+    adduct = data['adduct'] or adduct_hypothesis(applicable)
+    result = {'input': str(path), 'adduct': adduct, 'formula_hypotheses': applicable[:3] if adduct else [],
+              'mass_tolerance': tolerance, 'status': 'ranked' if applicable else 'needs_formula'}
+    if not data['adduct']:
+        result.update(adduct_hypotheses=hypotheses)
+        if not adduct:
+            result.update(status='needs_adduct', next_step='provide-adduct')
+        else:
+            result['adduct_source'] = 'BUDDY'
+    return result
 
 
 def _adduct(params: dict, metadata: dict) -> str:
-    return params.get('adduct') or metadata.get('ionization') or '[M+H]+'
+    adduct = params.get('adduct') or metadata.get('ionization')
+    if not adduct:
+        raise ValueError('Supply the adduct from BUDDY or an explicit spectrum ionization header')
+    return adduct
 
 
 def generate_structures_frigid(params: dict, job_dir: Path, config: dict, devices: str | None, log) -> dict:
@@ -389,7 +416,9 @@ def summarize(task: str, result: dict, params: dict) -> dict:
         return {'status': result.get('status'), 'formula': result['formula'],
                 'scored_structures': len(result['candidates']), 'scoring_only': task == 'score_candidates',
                 'candidates': [_candidate(row) for row in result['candidates'][:params.get('top_k', 10)]],
-                'rejected': result['rejected']}
+                'rejected': result['rejected'],
+                **{key: result[key] for key in ('next_step', 'adduct', 'adduct_source', 'adduct_hypotheses')
+                   if key in result}}
     if task in ('retrieve_atlas', 'search_pubchem_mass', 'search_pubchem_formulas', 'elucidate_feature', 'score_prepared_feature'):
         evidence = dict(result.get('review_evidence') or {})
         evidence.pop('matched_peaks', None)
@@ -398,6 +427,7 @@ def summarize(task: str, result: dict, params: dict) -> dict:
                 'formula_results': result.get('formula_results', []), 'next_step': result.get('next_step'),
                 'candidates': [_candidate(row) for row in result.get('candidates', [])], 'review_evidence': evidence,
                 **{key: result[key] for key in ('pubchem_mass_search', 'prediction_complete', 'scored_structures',
+                                               'adduct', 'adduct_source', 'adduct_hypotheses',
                                                'retrieval_path', 'report_path') if key in result}}
     if task == 'predict_fingerprint_mist':
         ranked = sorted(range(len(result['probabilities'])), key=lambda bit: result['probabilities'][bit], reverse=True)

@@ -418,6 +418,7 @@ function renderEmpty() {
   const res = S.result, r = S.index[S.r];
   const cmd = kind => `msms-structure-elucidation review --result ${esc(r.path)} --proposals ${kind} --model iceberg`;
   let why = {
+    'needs-adduct': 'Supply the precursor adduct in the spectrum’s <code>&gt;ionization</code> header. See <code>retrieval.json</code> for any BUDDY formula and adduct hypotheses.',
     'no-formula': 'MSBuddy proposed no molecular formula and PubChem was not searched. Rerun retrieval without <code>--no-pubchem</code> so formulas of PubChem structures matching the precursor mass are tried.',
     'no-pubchem-formula': 'Neither MSBuddy nor a PubChem mass search found a formula for this precursor. Review the spectrum (adduct, in-source fragment, isotope, noise) and decide whether to generate structures de novo with FRIGID (<code>msms-denovo</code>).',
     'not-in-atlas': `${fhtml(res.formula)} has PubChem structures but no ICEBERG Atlas entry. Predict them with ICEBERG:<br><code>${cmd('pubchem')}</code>`,
@@ -426,7 +427,7 @@ function renderEmpty() {
     'no-candidates': 'Atlas or model predictions were available but none could be compared with this spectrum. Check the formula results below.',
     'blocked-model-assets': 'The ICEBERG Atlas lacks an exact collision energy for this formula, so every atlas structure must be predicted with local ICEBERG, but the ms-pred checkout or checkpoints were not available. Set <code>--ms-pred-dir</code> and the ICEBERG checkpoints (or <code>configs/default.yaml</code>) and rerun retrieval.',
   }[r.outcome] || 'No ranked candidates are available.';
-  if (res.search_mode === 'pubchem-mass') {
+  if (res.search_mode === 'pubchem-mass' && r.outcome !== 'needs-adduct') {
     why = res.status === 'no_candidates'
       ? 'No eligible PubChem structures matched the selected mass window and filters.'
       : 'The PubChem mass search or model prediction did not complete. Check the errors and model assets in retrieval.json, then resume the same mass-only search.';
@@ -805,14 +806,17 @@ function renderEvidence() {
     .sort((a, b) => sp.exp[b][1] - sp.exp[a][1]).slice(0, 10);
   const hyps = (res.formula_hypotheses || []).map(h => h.formula).filter(f => f && f !== (c.formula || res.formula));
   const pair = sp.pair;
+  const coverage = !sp.merged && c.peak_evidence?.energies[pair.experimental_key];
   const energyText = sp.merged
     ? `Merged <b>${pair.input_values.map(v => fmt(v, 0)).join('/')} ${esc(pair.input_unit)}</b> experimental spectra with predictions at <b>${pair.model_energies_ev.map(v => fmt(v, 0)).join('/')} eV</b>. Peaks within 20 ppm are combined by summed intensity and an intensity-weighted m/z centroid.`
     : pair.acquisition_mode === 'stepped' ? `Measured <b>${energyLabel(pair)} ${esc(pair.input_unit)}</b> compared once with a prediction summed across <b>${fmt(pair.model_energies_ev, 0)} eV</b> and normalized after merging.`
     : `Experimental <b>${energyLabel(pair)} ${esc(pair.input_unit)}</b> paired with the prediction at <b>${fmt(pair.model_energies_ev ?? pair.model_energy_ev ?? pair.atlas_ev, 0)} eV</b>${pair.delta_ev != null ? ` (Δ ${fmt(pair.delta_ev, 1)} eV)` : ''}`;
   $('evidence').innerHTML = `<div class="ev-grid">
     <div class="ev-item"><h3>Match</h3>
-      <p>${sp.merged ? 'Overall ' : ''}entropy similarity <b>${fmt(pair.entropy_similarity ?? c.entropy_similarity, 3)}</b> · explained intensity <b>${pct(c.explained_intensity)}</b></p>
+      <p>${sp.merged ? 'Overall ' : ''}entropy similarity <b>${fmt(pair.entropy_similarity ?? c.entropy_similarity, 3)}</b> · explained intensity <b>${pct(coverage?.explained_intensity ?? c.explained_intensity)}</b></p>
+      ${coverage ? `<p>${coverage.matched_peak_count} of ${coverage.total_peak_count} peaks matched</p>` : ''}
       <p>${energyText}</p>
+      ${c.peak_evidence ? '<button type="button" data-download-peak-evidence>Download peak evidence</button>' : ''}
       ${(c.ambiguity || []).map(a => `<p class="warn">${esc(a)}</p>`).join('')}
       <p class="sub">Similarity ranks candidates for this spectrum; it is not identification confidence.</p></div>
     <div class="ev-item"><h3>Provenance</h3>
@@ -979,15 +983,19 @@ function rankedSmilesCSV() {
   }).join(',')).join('\r\n') + '\r\n';
 }
 
-function downloadSmilesCSV() {
-  const url = URL.createObjectURL(new Blob([rankedSmilesCSV()], { type: 'text/csv;charset=utf-8' }));
+function downloadFile(filename, content, type) {
+  const url = URL.createObjectURL(new Blob([content], {type}));
   const link = document.createElement('a');
   link.href = url;
-  link.download = 'ranked_smiles.csv';
+  link.download = filename;
   document.body.appendChild(link);
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function downloadSmilesCSV() {
+  downloadFile('ranked_smiles.csv', rankedSmilesCSV(), 'text/csv;charset=utf-8');
 }
 
 async function exportReport() {
@@ -1062,6 +1070,12 @@ function wire() {
   $('frag-list').addEventListener('mouseover', e => { const b = e.target.closest('[data-peak]'); if (b) previewFragment(Number(b.dataset.peak)); });
   $('frag-list').addEventListener('mouseleave', () => previewFragment(null));
   $('evidence').addEventListener('click', e => {
+    if (e.target.closest('[data-download-peak-evidence]')) {
+      const {smiles, formula, source, energy_alignment, peak_evidence} = cand();
+      const content = {smiles, formula, source, adduct: S.result.adduct, energy_alignment, ...peak_evidence};
+      downloadFile('peak_evidence.json', JSON.stringify(content, null, 2), 'application/json');
+      return;
+    }
     const u = e.target.closest('[data-unexplained]'); if (!u) return;
     const i = Number(u.dataset.unexplained), mz = spectraFor(cand()).exp[i][0];
     S.zoom = [Math.max(0, mz - 25), mz + 25]; selectPeak({ k: S.cand, kind: 'e', i });

@@ -21,7 +21,7 @@ from msms_structure_elucidation.pubchem import DEFAULT_ELEMENTS
 from msms_structure_elucidation.atlas import AtlasNoEntry, download_mgf
 from msms_structure_elucidation.config import asset, choice, settings, gpu_workers_per_gpu, simulator_profile
 from msms_structure_elucidation.report import write_report
-from msms_structure_elucidation.spectrum import inspect_ms, mass_tolerance
+from msms_structure_elucidation.spectrum import adduct_hypothesis, inspect_ms, mass_tolerance, with_adduct
 
 _MODEL_SEMAPHORE = None
 
@@ -84,7 +84,8 @@ def worker(python: str, action: str, **kwargs):
                 int(kwargs['top_k']), kwargs['experimental_unit'])
         if action == 'formula':
             return science.formula_candidates(str(kwargs['spectrum']), kwargs['experimental_unit'],
-                ms1_ppm=float(kwargs.get('ms1_ppm') or 5.0), ms2_ppm=float(kwargs.get('ms2_ppm') or 10.0))
+                ms1_ppm=float(kwargs.get('ms1_ppm') or 5.0), ms2_ppm=float(kwargs.get('ms2_ppm') or 10.0),
+                config_path=kwargs.get('config_path'))
         if action == 'validate':
             return science.validate_smiles(json.loads(Path(kwargs['smiles_json']).read_text()), kwargs['formula'],
                                            bool(kwargs.get('keep_duplicates')), bool(kwargs.get('strip_stereo')))
@@ -371,7 +372,45 @@ def run(args):
             'Pass --instrument or --ms1-ppm/--ms2-ppm (Orbitrap: 5/10).')
     python_option = (getattr(args, 'ms_pred_python', None) or
                      asset(config.get('models', {}).get('simulator', {}).get('python'), config))
-    python = None if mass_only else model_python(python_option)
+    selected_formulas = []
+    if not mass_only:
+        if getattr(args, 'formulas_file', None):
+            selected_formulas = [x.strip() for x in Path(args.formulas_file).read_text().splitlines()
+                                 if x.strip() and not x.startswith('#')]
+        elif args.formula or data['metadata'].get('formula'):
+            selected_formulas = [args.formula or data['metadata']['formula']]
+    python = None
+    inferred = None
+    buddy_options = {'experimental_unit': args.collision_unit, 'ms1_ppm': tolerance['ms1_ppm'],
+                     'ms2_ppm': tolerance['ms2_ppm'], 'config_path': getattr(args, 'config', None)}
+    if not data['adduct']:
+        if not mass_only:
+            python = model_python(python_option)
+            try:
+                inferred = worker(python, 'formula', spectrum=path, **buddy_options)
+            except (OSError, RuntimeError, ValueError) as exc:
+                result.update(status='error', adduct_inference_error=str(exc))
+                _save(result, out, args.no_report)
+                raise RuntimeError(f'BUDDY adduct evaluation failed: {exc} (result: {out / "retrieval.json"})') from exc
+            result['adduct_hypotheses'] = inferred
+            data['adduct'] = adduct_hypothesis(inferred, selected_formulas)
+        if not data['adduct']:
+            result.update(status='needs_adduct', formula=next(iter(selected_formulas), None),
+                          next_step='provide-adduct', prediction_complete=False)
+            if mass_only:
+                result['warnings'].append('PubChem mass filtering needs an explicit >ionization header.')
+            else:
+                result['warnings'].append('BUDDY did not resolve a unique adduct. Supply an >ionization header or review the recorded formula/adduct hypotheses.')
+            if getattr(args, 'prepare_only', False):
+                from msms_structure_elucidation.preparation import publish
+                publish(out, result, args)
+            _save(result, out, args.no_report)
+            print(json.dumps({'output_dir': str(out), 'status': result['status'], 'warnings': result['warnings']}))
+            return 0
+        path = with_adduct(path, out / 'buddy_resolved_spectrum.ms', data['adduct'])
+        result.update(adduct=data['adduct'], adduct_source='BUDDY', resolved_input=str(path))
+    if not mass_only and python is None:
+        python = model_python(python_option)
     formulas = []
     mass_groups = {}
     if mass_only:
@@ -396,15 +435,15 @@ def run(args):
             'ppm': group['candidates'][0]['mass_error_ppm'], 'source': result['formula_source']}
             for group in found['formulas']]
     elif getattr(args, 'formulas_file', None):
-        formulas = [x.strip() for x in Path(args.formulas_file).read_text().splitlines() if x.strip() and not x.startswith('#')]
+        formulas = selected_formulas
         result['formula_source'] = 'user list'
     elif args.formula or data['metadata'].get('formula'):
         formulas = [args.formula or data['metadata']['formula']]
         result['formula_source'] = 'provided' if args.formula else 'input'
     else:
         try:
-            inferred = worker(python, 'formula', spectrum=path, experimental_unit=args.collision_unit,
-                              ms1_ppm=tolerance['ms1_ppm'], ms2_ppm=tolerance['ms2_ppm'])
+            if inferred is None:
+                inferred = worker(python, 'formula', spectrum=path, **buddy_options)
             formulas = [x['formula'] for x in inferred[:3]]
             result['formula_hypotheses'] = inferred
             result['formula_source'] = 'MSBuddy inferred'
@@ -557,10 +596,10 @@ def _finalize_result(result: dict, data: dict, candidates: list, operational_err
             'weak_match_review_suggested': best['entropy_similarity'] < 0.5 or best['explained_intensity'] < 0.5 or len(best['matched_peaks']) < 10}
     result['status'] = ('blocked_model_assets' if operational_error and any(r['status'] == 'blocked_model_assets' for r in result['formula_results']) else
         'error' if operational_error else 'ranked' if candidates else
-        result['status'] if result['status'] == 'needs_formula' else 'no_atlas_coverage' if
+        result['status'] if result['status'] in ('needs_formula', 'needs_adduct') else 'no_atlas_coverage' if
         not mass_only and all(r['status'] == 'no_atlas_coverage' for r in result['formula_results']) else 'no_candidates')
     if mass_only or direct_formulas:
-        result['prediction_complete'] = not operational_error
+        result['prediction_complete'] = not operational_error and result['status'] != 'needs_adduct'
         result['scored_structures'] = sum(r.get('scored_structures', 0) for r in result['formula_results'])
     if result['status'] == 'no_atlas_coverage':
         result['next_step'] = 'iceberg-pubchem'
@@ -606,6 +645,9 @@ def review(args):
     """Validate agent-proposed SMILES, reuse atlas matches, simulate absent structures."""
     result_path = Path(args.result).resolve()
     result = json.loads(result_path.read_text())
+    if result.get('status') == 'needs_adduct':
+        raise ValueError('Review requires an adduct; supply an >ionization header and rerun retrieval')
+    spectrum = result.get('resolved_input') or result['input']
     config = settings(getattr(args, 'config', None))
     options = _model_options(args, config, default_model='glacier')
     formula = getattr(args, 'formula', None) or result.get('formula')
@@ -629,7 +671,7 @@ def review(args):
             row.get('missing_energies_ev') or row.get('atlas_adduct')
             for row in result.get('formula_results', []) if row['formula'] == formula) \
             and _same_adduct(_mgf_adduct(Path(atlas_mgf)) or result.get('adduct', '[M+H]+'), result.get('adduct', '[M+H]+')):
-        atlas = worker(python, 'rank', spectrum=result['input'], mgf=atlas_mgf,
+        atlas = worker(python, 'rank', spectrum=spectrum, mgf=atlas_mgf,
                        formula=formula, top_k=100000,
                        experimental_unit=result['collision_unit'])
         atlas_candidates = atlas['candidates']
@@ -657,7 +699,7 @@ def review(args):
             raise FileNotFoundError('Review simulation requires --ms-pred-dir or models.simulator.ms_pred_src')
         temp = result_path.parent / 'review_smiles.json'
         temp.write_text(json.dumps(missing))
-        added.extend(worker(python, 'simulate', spectrum=result['input'],
+        added.extend(worker(python, 'simulate', spectrum=spectrum,
             smiles_json=temp, formula=formula, output_dir=result_path.parent,
             experimental_unit=result['collision_unit'],
             instrument=_instrument(getattr(args, 'instrument', None) or result.get('instrument') or config.get('models', {}).get('simulator', {}).get('instrument')),
@@ -698,7 +740,7 @@ def convert_mgf_command(args):
     statuses = Counter(r['status'] for r in manifest)
     print(json.dumps({'output_dir': str(Path(args.output_dir).resolve()), 'ready': statuses.pop('ready', 0),
         'needs_energy': statuses.pop('needs_energy', 0), **dict(statuses),
-        'adducts': dict(Counter(r['adduct'] for r in manifest if r['status'] == 'ready'))}, indent=2))
+        'adducts': dict(Counter(r['adduct'] or 'unresolved' for r in manifest if r['status'] == 'ready'))}, indent=2))
     return 0
 
 
@@ -934,7 +976,9 @@ def denovo(args):
     formula = result.get('formula')
     if not formula:
         raise ValueError('FRIGID requires a formula; rerun retrieval with --formula')
-    generated = run_denovo(result['input'], formula, result['adduct'], result_path.parent,
+    if not result.get('adduct'):
+        raise ValueError('FRIGID requires an adduct; supply an >ionization header and rerun retrieval')
+    generated = run_denovo(result.get('resolved_input') or result['input'], formula, result['adduct'], result_path.parent,
         ms_pred_python=model_python(args.ms_pred_python), frigid_python=args.frigid_python,
         frigid_dir=args.frigid_dir, mist_ckpt=args.mist_ckpt, dlm_ckpt=args.dlm_ckpt,
         num_rounds=args.num_rounds, top_k=args.top_k, iceberg_gen_ckpt=args.iceberg_gen_ckpt,

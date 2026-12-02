@@ -3,12 +3,38 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from msms_structure_elucidation.collision import stepped_components
 
 
 # Default precursor (MS1) and fragment (MS2) tolerances by mass analyzer, in ppm.
 MASS_TOLERANCE_PPM = {'Q-TOF': (10.0, 20.0), 'Orbitrap': (5.0, 10.0)}
+
+
+def adduct_hypothesis(hypotheses: list[dict], formulas: list[str] | None = None) -> str | None:
+    """Use an adduct only when BUDDY supports a single applicable hypothesis."""
+    adducts = {row['adduct'] for row in hypotheses if (not formulas or row['formula'] in formulas)
+               and row.get('adduct')}
+    return next(iter(adducts)) if len(adducts) == 1 else None
+
+
+def with_adduct(source: Path, target: Path, adduct: str) -> Path:
+    """Materialize the chosen adduct without changing the original spectrum."""
+    if source.resolve() == target.resolve():
+        raise ValueError('The resolved spectrum path must differ from the original input')
+    handle = NamedTemporaryFile(mode='w', dir=target.parent, delete=False)
+    temporary = Path(handle.name)
+    try:
+        with handle, source.open() as original:
+            handle.write(f'>ionization {adduct}\n')
+            for line in original:
+                if line.lstrip().lower().split()[:1] not in (['>ionization'], ['#ionization']):
+                    handle.write(line)
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return target
 
 
 def mass_tolerance(instrumentation: str | None) -> dict:
@@ -39,7 +65,8 @@ def inspect_ms(path: Path, collision_unit: str) -> dict:
         if line.startswith('#'):
             key, _, value = line[1:].partition(' ')
             if key.lower() in ('compound', 'parentmass', 'ionization', 'instrumentation',
-                               'formula', 'stepped_collision_energies'):
+                               'formula', 'stepped_collision_energies', 'polarity', 'ionmode',
+                               'ion_mode', 'charge'):
                 metadata[key.lower()] = value
             continue
         if line.startswith('>'):
@@ -69,6 +96,7 @@ def inspect_ms(path: Path, collision_unit: str) -> dict:
     parentmass = float(metadata['parentmass'])
     if not math.isfinite(parentmass) or parentmass <= 0:
         raise ValueError(f'{path}: invalid parentmass')
+    adduct = (metadata.get('ionization') or '').strip() or None
     if metadata.get('stepped_collision_energies'):
         if len(raw_spectra) != 1:
             raise ValueError('Stepped acquisition requires one measured composite spectrum')
@@ -78,7 +106,7 @@ def inspect_ms(path: Path, collision_unit: str) -> dict:
                     'acquisition_mode': 'stepped'}
                    for value, ev, model_ev in zip(info['values'], info['energies_ev'], info['model_energies_ev'])]
         return {'metadata': metadata, 'spectra': {'stepped': next(iter(raw_spectra.values()))},
-                'parentmass': parentmass, 'adduct': metadata.get('ionization', '[M+H]+'),
+                'parentmass': parentmass, 'adduct': adduct,
                 'peaks': sum(map(len, raw_spectra.values())), 'collision_unit': collision_unit,
                 'header_units': sorted(header_units), 'energy_mapping': mapping,
                 'acquisition_mode': 'stepped', 'stepped_collision': info}
@@ -92,6 +120,6 @@ def inspect_ms(path: Path, collision_unit: str) -> dict:
         energy_mapping.append({'input_value': float(source), 'input_unit': collision_unit,
                                'collision_energy_ev': ev, 'model_energy_ev': int(round(ev))})
     return {'metadata': metadata, 'spectra': spectra, 'parentmass': parentmass,
-            'adduct': metadata.get('ionization', '[M+H]+'),
+            'adduct': adduct,
             'peaks': sum(map(len, spectra.values())), 'collision_unit': collision_unit,
             'header_units': sorted(header_units), 'energy_mapping': energy_mapping}

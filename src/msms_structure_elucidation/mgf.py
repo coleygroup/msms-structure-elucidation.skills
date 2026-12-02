@@ -210,8 +210,10 @@ def convert_mgf(input_path: Path, output_dir: Path, unit: str,
         # A feature finder's stated adduct counts unless it is the default every feature gets.
         if stated and (stated != default or not ion.get('partners')):
             adduct, source = stated, 'mgf'
+        elif ion.get('partners') or ion.get('role', 'molecule') != 'molecule':
+            adduct, source = ion.get('adduct'), 'ion_identity'
         else:
-            adduct, source = ion.get('adduct') or default, 'ion_identity' if ion else 'default'
+            adduct, source = None, 'unresolved'
         base = {'feature_id': feature, 'feature_id_field': feature_id_field,
             'mgf_entry': index, 'collision_unit': unit,
             'collision_energy': None if isinstance(ce, tuple) else ce,
@@ -233,7 +235,7 @@ def convert_mgf(input_path: Path, output_dir: Path, unit: str,
         if base['ion_role'] != 'molecule' and not elucidate_all_ions:
             manifest.append({**base, 'status': base['ion_role'], 'ms_path': ''})
             continue
-        if adduct not in MODEL_ADDUCTS and not elucidate_all_ions:
+        if adduct and adduct not in MODEL_ADDUCTS and not elucidate_all_ions:
             manifest.append({**base, 'status': 'unsupported_adduct', 'ms_path': ''})
             continue
         if ce is None or any(not math.isfinite(value) or value <= 0 for value in (ce if isinstance(ce, tuple) else [ce])) or not math.isfinite(parentmass) or parentmass <= 0:
@@ -268,8 +270,14 @@ def convert_mgf(input_path: Path, output_dir: Path, unit: str,
                 safe += '__' + hashlib.sha256(feature.encode()).hexdigest()[:8]
             path = output_dir / f'{safe}{f"_rep{replicate+1}" if replicates > 1 else ""}.ms'
             first = selected[0][0]
-            lines = [f'>compound {feature}', f'>parentmass {first["parentmass"]}',
-                f'>ionization {first["adduct"] if first["adduct"] in MODEL_ADDUCTS else "[M-H]-" if first["adduct"].endswith("-") else "[M+H]+"}']
+            lines = [f'>compound {feature}', f'>parentmass {first["parentmass"]}']
+            if first['adduct']:
+                ion = first['adduct']
+                lines.append(f'>ionization {ion if ion in MODEL_ADDUCTS else "[M-H]-" if ion.endswith("-") else "[M+H]+"}')
+            for key, headers in (('charge', ('CHARGE',)), ('polarity', ('POLARITY', 'IONMODE', 'ION_MODE'))):
+                value = next((selected[0][2][header] for header in headers if selected[0][2].get(header)), None)
+                if value:
+                    lines.append(f'>{key} {value}')
             if first['stepped_collision_energies']:
                 lines.append('>stepped_collision_energies ' + ','.join(map(str, first['stepped_collision_energies'])))
             if first['formula']:

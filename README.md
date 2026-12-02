@@ -75,6 +75,7 @@ The public atlas does not contain licensed NIST structures. A good spectral matc
 
 - An interactive report with ranked structures, a merged mirror spectrum by default, individual energy views, fragment highlighting, candidate comparison, formula hypotheses, and the evidence behind each rank.
 - `retrieval.json`, the machine-readable record of formulas, energy conversion, candidate scores, sources, and explicit outcomes such as no atlas coverage or missing model assets.
+- Candidate `peak_evidence` in `retrieval.json` and a **Download peak evidence** action in the viewer. Each scored energy includes the matched and unexplained observed peaks, match tolerances, and the total peak count and intensity used to calculate coverage. A stepped acquisition has one coverage record for its measured composite.
 - A local review page where candidate decisions and fragment notes are saved to `review_notes.json`. A batch of unknowns can be reviewed together in one page.
 
 For manual installation, batch processing, model files and command-line options, see the [technical guide](docs/technical-guide.md). The [workflow completion hooks](docs/workflow-hooks.md) help the agent track unfinished analyses. The detailed agent procedures live in [AGENTS.md](AGENTS.md), the [scientific workflow](.agents/workflows/msms-elucidation.md), and the [skills](.agents/skills).

@@ -95,6 +95,14 @@ assert.match(elements.evidence.innerHTML, /Mass error: -2\.500 ppm/);
 assert.match(elements.evidence.innerHTML, /compound\/123/);
 assert.match(elements.evidence.innerHTML, /Other mass-matched formulas in this search/);
 assert.doesNotMatch(elements.evidence.innerHTML, /rerun retrieval/);
+assert.doesNotMatch(elements.evidence.innerHTML, /Download peak evidence/);
+result.candidates[0].peak_evidence = {energies: {
+  '10.0': {explained_intensity: 0.5, matched_peak_count: 1, total_peak_count: 2},
+}};
+vm.runInContext('renderEvidence()', context);
+assert.match(elements.evidence.innerHTML, /explained intensity <b>50%<\/b>/);
+assert.match(elements.evidence.innerHTML, /1 of 2 peaks matched/);
+assert.match(elements.evidence.innerHTML, /Download peak evidence/);
 
 const snapshot = JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(
   root, 'demo/msms-structure-elucidation/source.json.gz'))));

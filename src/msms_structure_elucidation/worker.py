@@ -128,6 +128,13 @@ def model_collision_energies_ev(experimental: dict, source: dict | None = None) 
     return rounded
 
 
+def _experimental_adduct(metadata: dict) -> str:
+    adduct = (metadata.get('ionization') or '').strip()
+    if not adduct:
+        raise ValueError('An explicit or BUDDY-resolved ionization is required for experimental scoring')
+    return adduct
+
+
 def _scoring_prediction(predicted, source: dict):
     """Merge stepped predictions once, preserving the untouched component spectra."""
     if 'stepped' not in source:
@@ -236,7 +243,11 @@ def sort_candidates(candidates: list[dict], ambiguity_band: float = AMBIGUITY_BA
     return result
 
 
-def _explained(experimental, predicted, alignment, ppm=10):
+PEAK_MATCH_PPM = 10
+PEAK_MATCH_MIN_DA = 0.002
+
+
+def _explained(experimental, predicted, alignment, ppm=PEAK_MATCH_PPM):
     """Fraction of experimental intensity within ppm of a predicted peak, and the matched peaks."""
     import numpy as np
     matched = []
@@ -254,10 +265,44 @@ def _explained(experimental, predicted, alignment, ppm=10):
         right = np.minimum(np.searchsorted(masses, mzs), len(masses) - 1)
         left = np.maximum(right - 1, 0)
         nearest = np.where(np.abs(masses[left] - mzs) <= np.abs(masses[right] - mzs), masses[left], masses[right])
-        hit = np.abs(nearest - mzs) <= np.maximum(0.002, mzs * ppm * 1e-6)
+        hit = np.abs(nearest - mzs) <= np.maximum(PEAK_MATCH_MIN_DA, mzs * ppm * 1e-6)
         covered += float(intens[hit].sum())
         matched.extend({'ce': ce, 'mz': float(mz), 'predicted_mz': float(p)} for mz, p in zip(mzs[hit], nearest[hit]))
     return (covered / total if total else 0.0), matched
+
+
+def _peak_evidence(experimental: dict, alignment: list[dict], matches: list[dict]) -> dict:
+    """Export the exact observed peak set and coverage for each scored energy."""
+    import numpy as np
+
+    by_energy = defaultdict(dict)
+    for peak in matches:
+        by_energy[peak['ce']][peak['mz']] = peak['predicted_mz']
+    energies = {}
+    for pair in alignment:
+        key = pair['experimental_key']
+        observed = experimental[key]
+        matched, unexplained = [], []
+        for mass, abundance in zip(observed.masses, observed.intens):
+            mz, intensity = float(mass), float(abundance)
+            peak = {'mz': mz, 'intensity': intensity}
+            predicted_mz = by_energy[key].get(mz)
+            if predicted_mz is None:
+                unexplained.append(peak)
+            else:
+                matched.append({**peak, 'predicted_mz': predicted_mz, 'mass_error_da': mz - predicted_mz})
+        total_count = len(matched) + len(unexplained)
+        total_intensity = float(np.asarray(observed.intens, dtype=float).sum())
+        matched_intensity = sum(peak['intensity'] for peak in matched)
+        energies[key] = {
+            'prediction_key': pair['prediction_key'], 'matched_peak_count': len(matched),
+            'total_peak_count': total_count, 'matched_intensity': matched_intensity,
+            'total_intensity': total_intensity,
+            'explained_intensity': matched_intensity / total_intensity if total_intensity else 0.0,
+            'matched_peaks': matched, 'unexplained_peaks': unexplained,
+        }
+    return {'schema_version': 1, 'matching_tolerance': {'ppm': PEAK_MATCH_PPM, 'min_da': PEAK_MATCH_MIN_DA},
+            'energies': energies}
 
 
 def rank(spectrum: str, mgf: str, formula: str, top_k: int,
@@ -266,7 +311,7 @@ def rank(spectrum: str, mgf: str, formula: str, top_k: int,
     from ms_pred.common import CompositeMassSpec, MassSpec
     metadata, experimental, source = _experimental_spectra(spectrum, experimental_unit)
     precursor = float(metadata['parentmass'])
-    expected = common.formula_mass(formula) + common.ion2mass[metadata.get('ionization', '[M+H]+')]
+    expected = common.formula_mass(formula) + common.ion2mass[_experimental_adduct(metadata)]
     if abs(expected - precursor) > max(0.01, precursor * 20e-6):
         raise ValueError(f'Formula/adduct precursor mismatch: {formula} predicts {expected:.4f}, observed {precursor:.4f}')
     grouped = defaultdict(list)
@@ -331,6 +376,8 @@ def rank(spectrum: str, mgf: str, formula: str, top_k: int,
         if index < top_k:  # serializing every structure's spectra is slow for large formulas
             candidate['predicted_spectra'] = _serial_spec(predicted)
             candidate['predicted_fragment_ids'] = _serial_fragment_ids(predicted, atlas_fragments)
+            candidate['peak_evidence'] = _peak_evidence(experimental, candidate['energy_alignment'],
+                                                        candidate['matched_peaks'])
     from rdkit import Chem
     for candidate in top:
         candidate['structure_image'] = _structure_image(candidate['smiles'])
@@ -342,65 +389,84 @@ def rank(spectrum: str, mgf: str, formula: str, top_k: int,
 
 
 def formula_candidates(spectrum: str, experimental_unit: str, max_candidates: int = 3,
-                       ms1_ppm: float = 5.0, ms2_ppm: float = 10.0) -> list[dict]:
-    """Use ms-pred's MSBuddy bridge, retaining evidence that formula is inferred."""
-    from ms_pred import common
-    metadata, _ = common.parse_spectra(spectrum)
-    if metadata.get('formula'):
-        return [{'formula': metadata['formula'], 'source': 'input'}]
-    # MSBuddy accepts MGF. Convert each .ms collision block to one MGF spectrum.
+                       ms1_ppm: float = 5.0, ms2_ppm: float = 10.0,
+                       config_path: str | None = None) -> list[dict]:
+    """Ask BUDDY for ranked formulas under each applicable adduct hypothesis."""
+    from msms_structure_elucidation.config import settings
+    from msms_structure_elucidation.ions import MODEL_ADDUCTS, PRIORITY
     from msms_structure_elucidation.spectrum import inspect_ms
     from tempfile import TemporaryDirectory
+
     parsed = inspect_ms(Path(spectrum), experimental_unit)
+    metadata = parsed['metadata']
+    known = parsed['adduct']
+    if known and metadata.get('formula'):
+        return [{'formula': metadata['formula'], 'adduct': known, 'source': 'input'}]
+    if known:
+        adducts = [known]
+    else:
+        charge = metadata.get('charge', '').strip()
+        if charge and charge not in ('1', '+', '-', '1+', '1-', '+1', '-1'):
+            raise ValueError('BUDDY adduct inference requires a singly charged precursor')
+        polarity = next((metadata[key].strip().lower() for key in ('polarity', 'ionmode', 'ion_mode')
+                         if metadata.get(key)), '')
+        signs = {sign for sign, labels in (
+            ('+', ('+', 'positive', 'pos', 'p', '+1', '1+')),
+            ('-', ('-', 'negative', 'neg', 'n', '-1', '1-')),
+        ) if polarity in labels or charge in labels}
+        if len(signs) > 1:
+            raise ValueError('Conflicting polarity and charge for BUDDY adduct inference')
+        adducts = [ion for ion in PRIORITY if ion in MODEL_ADDUCTS and (not signs or ion[-1] in signs)]
+
+    options = settings(config_path).get('pipeline', {}).get('formula_search', {})
+    titles = {}
     with TemporaryDirectory() as temp:
         mgf = Path(temp) / 'query.mgf'
         with mgf.open('w') as out:
-            for ce, peaks in parsed['spectra'].items():
-                charge = '1-' if parsed['adduct'].endswith('-') else '1+'
-                out.write(f"BEGIN IONS\nTITLE=query_{ce}\nPEPMASS={parsed['parentmass']}\nCHARGE={charge}\n"
-                          f"ADDUCT={parsed['adduct']}\n")
-                for mz, inten in peaks:
-                    out.write(f'{mz} {inten}\n')
-                out.write('END IONS\n')
-        from msms_structure_elucidation.config import settings
-        options = settings().get('pipeline', {}).get('formula_search', {})
+            for adduct in adducts:
+                for peaks in parsed['spectra'].values():
+                    title = f'query_{len(titles)}'
+                    titles[title] = adduct
+                    out.write(f"BEGIN IONS\nTITLE={title}\nPEPMASS={parsed['parentmass']}\n"
+                              f"CHARGE=1{adduct[-1]}\nADDUCT={adduct}\n")
+                    for mz, intensity in peaks:
+                        out.write(f'{mz} {intensity}\n')
+                    out.write('END IONS\n')
         if options.get('backend') == 'native':
             from ms_pred.common.buddy import form_from_mgf_buddy
             ranked = form_from_mgf_buddy(str(mgf), top_k_buddy_preds=max_candidates,
                 profile=None, ms1_ppm=ms1_ppm, ms2_ppm=ms2_ppm, fdr_cutoff=1.0,
                 halogen=options.get('halogen', True), backend='native',
                 buddy_runtime=options.get('buddy_runtime'), n_cpu=options.get('n_cpu', 1))
-            hypotheses = []
-            for entries in ranked.values():
-                for entry in sorted(entries, key=lambda row: row['rnk']):
-                    if entry['form'] and entry['form'] not in [h['formula'] for h in hypotheses]:
-                        hypotheses.append({'formula': entry['form'], 'rank': len(hypotheses) + 1,
-                            'source': 'BUDDY native inferred', 'backend': 'native',
-                            'attribution': 'Mingxun Wang @ UCR'})
-                    if len(hypotheses) >= max_candidates:
-                        return hypotheses
-            return hypotheses
-        try:
-            import msbuddy
-            # Use MSBuddy's own annotated MGF importer and formula ranking. MSBuddy keeps its database
-            # in a module global that every instance resets, so concurrent batch features take turns.
-            with _MSBUDDY_LOCK:
-                engine = msbuddy.Msbuddy(msbuddy.MsbuddyConfig(ppm=True, ms1_tol=ms1_ppm, ms2_tol=ms2_ppm))
-                engine.load_mgf(str(mgf))
-                engine.annotate_formula()
-            formulas = []
-            for data in engine.data:
-                for entry in getattr(data, 'candidate_formula_list', []) or []:
-                    formula = str(getattr(entry, 'formula', ''))
-                    if formula and formula not in formulas:
-                        formulas.append(formula)
-                    if len(formulas) >= max_candidates:
-                        break
-                if len(formulas) >= max_candidates:
-                    break
-            return [{'formula': f, 'source': 'MSBuddy inferred'} for f in formulas]
-        except (ImportError, AttributeError, ValueError) as exc:
-            raise RuntimeError(f'MSBuddy formula inference failed: {exc}. Supply --formula.') from exc
+            rows = {title: [entry['form'] for entry in sorted(entries, key=lambda row: row['rnk'])]
+                    for title, entries in ranked.items()}
+            provenance = {'source': 'BUDDY native inferred', 'backend': 'native',
+                          'attribution': 'Mingxun Wang @ UCR'}
+        else:
+            try:
+                import msbuddy
+                # MSBuddy keeps its database in a module global that each new engine resets.
+                with _MSBUDDY_LOCK:
+                    engine = msbuddy.Msbuddy(msbuddy.MsbuddyConfig(ppm=True, ms1_tol=ms1_ppm, ms2_tol=ms2_ppm))
+                    engine.load_mgf(str(mgf))
+                    engine.annotate_formula()
+                rows = {feature.identifier: [str(entry.formula) for entry in feature.candidate_formula_list or []]
+                        for feature in engine.data}
+            except (ImportError, AttributeError, ValueError) as exc:
+                raise RuntimeError(f'MSBuddy formula inference failed: {exc}') from exc
+            provenance = {'source': 'MSBuddy inferred'}
+
+    by_adduct = defaultdict(dict)
+    for title, formulas in rows.items():
+        adduct = known or titles.get(title)
+        if adduct is None:
+            raise RuntimeError(f'BUDDY returned an unrecognized spectrum identifier: {title}')
+        for formula in formulas:
+            if formula:
+                by_adduct[adduct].setdefault(formula, None)
+    return [{'formula': formula, 'adduct': adduct, 'rank': rank, **provenance}
+            for adduct in adducts
+            for rank, formula in enumerate(list(by_adduct[adduct])[:max_candidates], 1)]
 
 
 def validate_smiles(smiles: list[str], formula: str, keep_duplicates: bool = False,
@@ -463,7 +529,7 @@ def atlas_info(mgf: str, expected_energies: list[int], spectrum: str, formula: s
     from ms_pred import common
     metadata, _, _ = _experimental_spectra(spectrum, experimental_unit)
     precursor = float(metadata['parentmass'])
-    expected_mass = common.formula_mass(formula) + common.ion2mass[metadata.get('ionization', '[M+H]+')]
+    expected_mass = common.formula_mass(formula) + common.ion2mass[_experimental_adduct(metadata)]
     if abs(expected_mass - precursor) > max(0.01, precursor * 20e-6):
         raise ValueError(f'Formula/adduct precursor mismatch: {formula} predicts {expected_mass:.4f}, observed {precursor:.4f}')
     by_structure = {}
@@ -759,7 +825,7 @@ def simulate(spectrum: str, smiles: list[str], formula: str, model: str,
     runtime = dict(num_writers=num_writers, num_h5_chunks=num_h5_chunks,
                    feat_cache_size=feat_cache_size, sparse_k=sparse_k) if model == 'glacier' else {}
     for pred, receipt in _model_predictions(smiles, model_energies, False,
-            metadata.get('ionization', '[M+H]+'), model, checkpoint, gen_checkpoint, inten_checkpoint,
+            _experimental_adduct(metadata), model, checkpoint, gen_checkpoint, inten_checkpoint,
             instrument, cuda_devices, batch_size, num_cpu_workers, num_gpu_workers,
             force_recompute, prediction_cache, runtime):
         smi = pred.root_canonical_smiles
@@ -783,9 +849,12 @@ def simulate(spectrum: str, smiles: list[str], formula: str, model: str,
         raise RuntimeError(f'{model.upper()} returned {len(results)} spectra for {len(smiles)} structures')
     results = sort_candidates(results)
     floor = image_floor([c['entropy_similarity'] for c in results], top_k)
-    for candidate in results:
+    for index, candidate in enumerate(results):
         if candidate['entropy_similarity'] >= floor:
             candidate['structure_image'] = _structure_image(candidate['smiles'])
+        if top_k is None or index < top_k:
+            candidate['peak_evidence'] = _peak_evidence(experimental, candidate['energy_alignment'],
+                                                        candidate['matched_peaks'])
     return results
 
 
@@ -826,6 +895,7 @@ def main():
     parser.add_argument('--fragments', action='store_true', help='predict: annotate peaks with fragment formula and SMILES')
     parser.add_argument('--ms1-ppm', type=float, default=5.0)
     parser.add_argument('--ms2-ppm', type=float, default=10.0)
+    parser.add_argument('--config-path', help='formula: accepted workflow configuration')
     args = parser.parse_args()
     if args.action in ('rank', 'formula', 'simulate') and not args.experimental_unit:
         parser.error('--experimental-unit is required for experimental spectra')
@@ -867,7 +937,7 @@ def main():
             args.spectrum, args.formula, args.experimental_unit)
     elif args.action == 'formula':
         result = formula_candidates(args.spectrum, args.experimental_unit,
-                                    ms1_ppm=args.ms1_ppm, ms2_ppm=args.ms2_ppm)
+                                    ms1_ppm=args.ms1_ppm, ms2_ppm=args.ms2_ppm, config_path=args.config_path)
     elif args.action == 'validate':
         result = validate_smiles(json.loads(Path(args.smiles_json).read_text()), args.formula,
                                  args.keep_duplicates, args.strip_stereo)

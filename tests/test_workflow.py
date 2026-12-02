@@ -362,7 +362,7 @@ class WorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             spec = root / 'query.ms'
-            spec.write_text('>parentmass 100\n>collision 20 eV\n50 10\n')
+            spec.write_text('>parentmass 100\n>ionization [M+H]+\n>collision 20 eV\n50 10\n')
             mgf = root / 'atlas.mgf'; mgf.write_text('BEGIN IONS\nEND IONS\n')
             ranked = []
             def fake_worker(_, action, **kw):
@@ -418,7 +418,7 @@ class WorkflowTests(unittest.TestCase):
     def test_model_asset_block_is_fatal_and_recorded(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            spec = root / 'query.ms'; spec.write_text('>parentmass 100\n>collision 20 eV\n50 10\n')
+            spec = root / 'query.ms'; spec.write_text('>parentmass 100\n>ionization [M+H]+\n>collision 20 eV\n50 10\n')
             mgf = root / 'atlas.mgf'; mgf.write_text('BEGIN IONS\nEND IONS\n')
             args = SimpleNamespace(input=str(spec), collision_unit='eV', output_dir=str(root / 'out'),
                 formula='C2H4', formulas_file=None, ms_pred_python='python', atlas_mgf=str(mgf),
@@ -434,7 +434,7 @@ class WorkflowTests(unittest.TestCase):
     def test_absent_atlas_is_valid_empty_status(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            spec = root / 'query.ms'; spec.write_text('>parentmass 100\n>collision 20 eV\n50 10\n')
+            spec = root / 'query.ms'; spec.write_text('>parentmass 100\n>ionization [M+H]+\n>collision 20 eV\n50 10\n')
             args = SimpleNamespace(input=str(spec), collision_unit='eV', output_dir=str(root / 'out'),
                 formula='C2H4', formulas_file=None, ms_pred_python='python', atlas_mgf=None,
                 atlas_url=None, top_k=10, no_report=True)
